@@ -161,6 +161,7 @@ Describe 'Checking the release decision snapshot' {
             PSMODULE_GITHUB_SCRIPT                  = 'true'
             RELEASE_BUMP_SOURCE                     = ''
             RELEASE_DECISION                        = ''
+            RELEASE_PLAN                            = ''
             RELEASE_VERSION                         = ''
         }
         $savedEnvironment = @{}
@@ -192,13 +193,15 @@ Describe 'Checking the release decision snapshot' {
             $result = (Get-GitHubOutput -AsHashtable).result
             $env:RELEASE_DECISION = $result.Decision
             $env:RELEASE_BUMP_SOURCE = $result.BumpSource
+            $env:RELEASE_PLAN = $result.ReleasePlan
             $env:RELEASE_VERSION = $result.ReleaseVersion
             $checked = & $report | ConvertFrom-Json
 
             $checked.Decision | Should -BeExactly 'skip'
             $checked.BumpSource | Should -BeExactly 'release:skip'
-            $checked.MergeSha | Should -BeExactly $mergeSha
+            $checked.SourceSha | Should -BeExactly $mergeSha
             $result.Keys | Should -Not -Contain 'ReleaseVersion'
+            $result.Keys | Should -Not -Contain 'ReleasePlan'
             Should -Invoke gh -Times 3 -Exactly
         } finally {
             Pop-Location

@@ -1,8 +1,11 @@
 name: Release
 
-run-name: "Release - [${{ github.event.pull_request.title }} #${{ github.event.pull_request.number }}] by @${{ github.actor }}"
+run-name: "Release - [${{ github.event.pull_request.title || github.ref_name }}] by @${{ github.actor }}"
 
 on:
+  push:
+    branches:
+      - main
   pull_request:
     branches:
       - main
@@ -13,19 +16,76 @@ on:
       - synchronize
       - labeled
       - unlabeled
+      - edited
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.merged && github.event.pull_request.base.ref || github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
-permissions:
-  contents: write # Create releases and tags
-  pull-requests: write # Manage release labels and comment on pull requests
+permissions: {}
 
 jobs:
-  Release:
-    if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+  Plan:
+    name: Plan
+    if: ${{ github.event_name == 'push' || github.event.action != 'closed' }}
+    uses: ./.github/workflows/Release-Decision.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
+  CI:
+    name: CI
+    if: ${{ github.event_name == 'push' || github.event.action != 'closed' }}
+    uses: ./.github/workflows/Action-Test.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
+  PublishStable:
+    name: Publish stable
+    needs: [Plan, CI]
+    if: >-
+      ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+      && needs.Plan.outputs.Decision == 'release' }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write  # Create the release and its tags
+      pull-requests: read  # Verify the merged pull request and its release decision
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Require the calculated plan
+        shell: pwsh
+        env:
+          RELEASE_PLAN: ${{ needs.Plan.outputs.ReleasePlan }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_PLAN)) {
+            throw 'A release decision requires a plan from the Plan job.'
+          }
+
+      - name: Publish the tested release
+        uses: ./
+        with:
+          Mode: publish
+          ReleasePlan: ${{ needs.Plan.outputs.ReleasePlan }}
+
+  Release:
+    name: Prerelease and cleanup
+    needs: [Plan, CI]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.action == 'closed' || (github.event.action != 'edited'
+      && needs.Plan.result == 'success' && needs.Plan.outputs.Decision == 'release' && needs.CI.result == 'success'
+      && contains(github.event.pull_request.labels.*.name, 'release:prerelease'))) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write  # Create prereleases and clean up their tags
+      pull-requests: write  # Manage release labels and comment on pull requests
     steps:
       - name: Require the merge commit SHA
         if: ${{ github.event.action == 'closed' && github.event.pull_request.merged && !github.event.pull_request.merge_commit_sha }}
@@ -33,7 +93,7 @@ jobs:
         run: throw 'GitHub did not report the merge commit SHA.'
 
       - name: Checkout repo
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
           ref: >-
             ${{ github.event.action == 'closed' && github.event.pull_request.merged

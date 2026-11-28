@@ -45,15 +45,15 @@ The action publishes a prerelease for an open pull request with `release:prerele
 The prerelease name uses the head branch name. The version tag points to the exact pull request head commit.
 
 Only a push to the default branch can publish a stable release. The version tag points to the exact pushed commit.
-If a pull request merged into the default branch at that commit, the action uses its current labels.
-For a direct push without a matching pull request, set `DefaultBump` to `patch`, `minor`, or `major`.
+The action requires a pull request that merged into that branch at that commit. It uses the labels of that pull request.
+A direct push without a matching merged pull request does not publish, even with a configured `DefaultBump`.
 The action does not move an existing stable version tag. After publication, it sets each enabled major or minor tag to the same commit.
 
 By default, the release notes start with the pull request title and number, followed by the full pull request description.
 Put release-specific upgrade instructions in that description.
 
 When the pull request closes, Publish does not create a release. If `AutoCleanup` is `true`, it deletes matching prereleases and their tags.
-The `release:skip` label does not prevent cleanup.
+Cleanup does not require a bump or skip label.
 
 For cleanup, the action finds the version number after `VersionPrefix`. It then matches the exact, case-sensitive identifier for the head branch.
 The prefix can be empty or contain hyphens. If you change the prefix, cleanup does not remove prereleases that use the previous prefix.
@@ -62,10 +62,105 @@ The action uses [GitHub-Script](https://github.com/PSModule/GitHub-Script), whic
 
 ## Usage
 
-This example shows the prerelease and cleanup job. It does not publish stable releases.
+Run Calculate and CI on `pull_request` events, including `synchronize` and changes to labels.
+Also run them on pushes to the repository's default branch. For example, use the following triggers for a repository with `main` as its default branch:
 
 ```yaml
-name: Release-GHRepository
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, labeled, unlabeled, edited]
+  push:
+    branches: [main]
+```
+
+Give Calculate read access to contents and pull requests. Give the stable publisher `contents: write` and `pull-requests: read`.
+Pin the action to the full commit SHA of a published release that supports these inputs.
+Do not use a pull request head in a production workflow.
+Use a moving major tag only if the producer's release automation moves it only to compatible stable releases in that major version.
+
+### Calculate in CI
+
+Use the same action revision and release settings in CI and in the publisher.
+For example, set `DefaultBump` in the repository settings file or pass the same literal value to both invocations.
+
+```yaml
+- name: Calculate the release plan
+  id: calculate
+  uses: PSModule/Release-GHRepository@<released-commit-sha>
+  with:
+    Mode: calculate
+```
+
+Calculate does not change releases, tags, labels, or comments.
+When there is no bump label, it uses the configured default. Without either, the step fails and tells you how to select a bump or skip.
+A valid `release:skip` returns `skip` with no version or plan. CI can still run when publication is skipped.
+
+On `pull_request`, Calculate returns a prerelease version for an open pull request, even without `release:prerelease`.
+For a branch push other than a push to the target repository's default branch, Calculate also needs an open pull request with the exact source repository, branch, and pushed commit.
+If more than one matches, set `PullRequest` to the target `OWNER/REPO#NUMBER`. Always set it for a push in a fork.
+
+On a default-branch push, Calculate returns a stable version only when a merged pull request at that exact commit supplies a release decision.
+Use the version from the push run, not the preview from the pull request run. A failed read, a stale pull request, or an invalid decision fails the run without outputs.
+
+### Publish after CI
+
+Choose one stable publisher. In both paths, make the publish job depend on successful CI and limit it to pushes to the default branch.
+Check out the exact pushed commit (`github.sha`). Do not publish from `pull_request` or from a tag push.
+
+**Calculate and publish in one action invocation.** Use this step in the publish job when nothing else needs the stable version before publication.
+The action resolves the decision again. It publishes only for `release` and does nothing for a valid skip.
+
+```yaml
+- name: Calculate and publish the release
+  uses: PSModule/Release-GHRepository@<released-commit-sha>
+  with:
+    Mode: publish
+```
+
+**Calculate early and publish the same plan.** Run Calculate in a read-only `Plan` job on the same push. Expose `Decision`, `ReleaseVersion`, and `ReleasePlan` as job outputs.
+Use `ReleaseVersion` for build steps that need the version. Run the publish job only after `Plan` and CI succeed and `needs.Plan.outputs.Decision` is `release`.
+Require a nonempty `ReleasePlan` before invoking Publish so a missing output cannot fall back to one-step publication.
+
+```yaml
+- name: Require the calculated plan
+  shell: pwsh
+  env:
+    RELEASE_PLAN: ${{ needs.Plan.outputs.ReleasePlan }}
+  run: |
+    if ([string]::IsNullOrWhiteSpace($env:RELEASE_PLAN)) {
+      throw 'A release decision requires a plan from the Plan job.'
+    }
+
+- name: Publish the tested release
+  uses: PSModule/Release-GHRepository@<released-commit-sha>
+  with:
+    Mode: publish
+    ReleasePlan: ${{ needs.Plan.outputs.ReleasePlan }}
+```
+
+Pass the plan unchanged. Publish checks the workflow run, source commit, release settings, supported labels, release history, and PR notes before it writes.
+If the plan no longer matches, the action fails instead of publishing with a different version or different notes.
+Use `WhatIf: true` to preview either publish path.
+
+[This repository's pipeline](.github/workflows/Release.yml) uses the staged path.
+Its read-only `Release decision` job checks the candidate merge on PRs, including forks and changes that affect only documentation, and the exact pushed commit on `main`.
+It reads literal inputs from the `PublishStable` job. If it cannot resolve the publisher or its settings, it fails.
+CI still runs when the decision is `skip`. The publisher waits for both jobs.
+
+The decision result is advisory until branch policy requires a result for the current inputs.
+A label-only rerun does not invalidate an earlier pass on the same commit.
+See the [required check design][release-decision-check].
+
+### Publish and clean up prereleases
+
+Use a separate PR job for prereleases and cleanup. Keep it separate from the stable publisher.
+Use trusted base-repository code and run the write-enabled job only for same-repository pull requests.
+For an open PR, only a valid decision with `release:prerelease` can publish. Edits to the PR description do not require another prerelease.
+Handle `closed` for cleanup even when there is no release decision.
+
+```yaml
+name: Prerelease and cleanup
 
 on:
   pull_request:
@@ -83,14 +178,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.base.ref }}
   cancel-in-progress: false
 
-permissions:
-  contents: write # Create releases and tags
-  pull-requests: write # Manage release labels and comment on pull requests
+permissions: {}
 
 jobs:
   Release-GHRepository:
-    if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+    if: >-
+      ${{ github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.action == 'closed' || contains(github.event.pull_request.labels.*.name, 'release:prerelease')) }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write # Create releases and tags
+      pull-requests: write # Manage release labels and comment on pull requests
     steps:
       - name: Checkout code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -102,98 +200,7 @@ jobs:
         uses: PSModule/Release-GHRepository@<released-commit-sha>
 ```
 
-Pin the action to the full commit SHA of a published release that supports these inputs.
-Do not use a pull request head in a production workflow.
-Use a moving major tag only if the producer's release automation controls it and moves it only to compatible stable releases in that major version.
-
-The publishing job skips pull requests from forks. It checks out the base commit, not the pull request head.
-
-### Calculate a version
-
-Use `Mode: calculate` to validate a release decision and get a version without publishing.
-The action does not change releases, tags, labels, or comments in this mode, even when `WhatIf` is `false`.
-Use a workflow token that can read contents and pull requests in the target repository.
-
-```yaml
-- name: Calculate the release version
-  id: calculate
-  uses: PSModule/Release-GHRepository@<released-commit-sha>
-  with:
-    Mode: calculate
-```
-
-On `pull_request`, the action calculates a prerelease for the current open pull request.
-On a branch push other than a push to the target repository's default branch, it also calculates a prerelease.
-The open pull request must match the source repository, branch name, and exact pushed commit.
-The `release:prerelease` label is not necessary in either case.
-If more than one pull request matches, set `PullRequest` to the target `OWNER/REPO#NUMBER`.
-For a push in a fork, always set `PullRequest`.
-The action checks the selected pull request before it uses its labels.
-
-The action calculates a stable version only on a push to the target repository's default branch.
-It uses the labels of a pull request with that base repository, base branch, and merge commit.
-If there is no such pull request, the push needs a configured `DefaultBump` of `patch`, `minor`, or `major`.
-
-The action reads the current labels and latest stable release from the target repository.
-If GitHub reports no latest stable release, the action uses `0.0.0` as the baseline.
-A failed read, a stale pull request, or an invalid decision fails the run without outputs.
-
-### Check a pull request
-
-This repository's `Release decision` job runs on pull requests to `main`, including forks and changes that affect only documentation.
-It checks the candidate merge commit and uses the release settings and literal inputs from the local publisher in `.github/workflows/Release.yml`.
-The publisher must check out this repository at the workspace root before it invokes the local action.
-If the workflow route or its inputs cannot be resolved, the check fails. Do not use expressions for publisher inputs that this check must evaluate.
-The default settings file is optional. If the publisher names a file, include it in the candidate checkout.
-
-The job uses read-only permissions. It checks the current labels and revisions again before it reports its decision.
-Apply `release:skip` when a change does not need a release. The job still runs and passes for a valid skip.
-The job is separate from `Action-Test` and is advisory. It does not prevent merges, and a label rerun alone does not invalidate a previous pass.
-See the [required check design][release-decision-check] for future enforcement.
-
 If a fork contribution needs publication, follow [Prerelease a fork contribution][fork-prerelease].
-
-### Publish a version from Calculate
-
-Use the Calculate outputs from the same GitHub event and commit. Use the same version settings in both steps.
-Pass `ReleaseVersion` without the tag prefix. If Calculate returns `CalculatedAt`, pass it unchanged.
-Publish checks the current labels, stable release history, version settings, and target commit before it writes to GitHub.
-It rejects a stale or invalid version, a conflicting tag, and a supplied version when the event cannot publish.
-It does not replace a rejected value with a new version.
-
-On an open pull request with `release:prerelease`, use these steps to preview the handoff without changing GitHub:
-
-```yaml
-- name: Calculate the prerelease version
-  id: calculate
-  uses: PSModule/Release-GHRepository@<released-commit-sha>
-  with:
-    Mode: calculate
-
-- name: Preview the exact prerelease
-  if: ${{ steps.calculate.outputs.Decision == 'release' }}
-  uses: PSModule/Release-GHRepository@<released-commit-sha>
-  with:
-    Mode: publish
-    ReleaseVersion: ${{ steps.calculate.outputs.ReleaseVersion }}
-    CalculatedAt: ${{ steps.calculate.outputs.CalculatedAt }}
-    WhatIf: true
-```
-
-In another job of the same workflow run, expose both step outputs as job outputs and pass them through `needs`.
-If you do not need a separate Calculate step, omit both inputs. Publish calculates a version only when the event can publish:
-
-```yaml
-- name: Preview a prerelease with automatic version selection
-  uses: PSModule/Release-GHRepository@<released-commit-sha>
-  with:
-    Mode: publish
-    WhatIf: true
-```
-
-For a stable release, calculate and publish from the same default-branch push. Do not pass a prerelease version to that run.
-Before you adopt this version, update any workflow that publishes stable releases on a pull request close.
-This action change does not install a push trigger. Track the production transition in [#108][push-rollout].
 
 ## Inputs
 
@@ -205,15 +212,14 @@ If you omit an input or supply `null` or an empty string, the action keeps the f
 | --- | --- | --- | --- |
 | `Mode` | Use `calculate` for a read-only version or `publish` to create the release. | `publish` | false |
 | `PullRequest` | Select a pull request as `OWNER/REPO#NUMBER` for a branch push. Publish must run in the target repository. | `''` | false |
-| `ReleaseVersion` | Use the exact unprefixed version from Calculate. Omit it to calculate the version during Publish. | `''` | false |
-| `CalculatedAt` | Pass the unchanged ISO 8601 UTC Calculate output with `ReleaseVersion` for a date-dependent prerelease. | `''` | false |
+| `ReleasePlan` | Use the unchanged plan from Calculate in the same workflow run. Omit it to calculate the version during Publish. | `''` | false |
 | `AutoCleanup` | Delete prereleases after the pull request closes. | `true` | false |
 | `SettingsFilePath` | Select the repository settings file before startup. | `.github\auto-release.yml` | false |
 | `DefaultBump` | Select the bump when no bump or skip label exists. Accepts exactly `none`, `patch`, `minor`, or `major` with case-sensitive matching. | `none` | false |
 | `CreateMajorTag` | Create or update the floating major tag after a stable release. | `true` | false |
 | `CreateMinorTag` | Create or update the floating minor tag after a stable release. | `true` | false |
 | `DatePrereleaseFormat` | Append a [.NET date and time format](https://learn.microsoft.com/en-us/dotnet/standard/base-types/standard-date-and-time-format-strings) to prerelease versions. | `''` | false |
-| `IncrementalPrerelease` | Enable prerelease numbering. When false, replace a release at the same prerelease tag. A supplied `ReleaseVersion` cannot move that tag to a different commit. | `true` | false |
+| `IncrementalPrerelease` | Enable prerelease numbering. When false, replace a release at the same prerelease tag. A supplied `ReleasePlan` cannot move that tag to a different commit. | `true` | false |
 | `UsePRTitleAsReleaseName` | Use the pull-request title as the GitHub Release name. | `false` | false |
 | `UsePRBodyAsReleaseNotes` | Use the pull-request body as release notes. | `true` | false |
 | `UsePRTitleAsNotesHeading` | Add the pull-request title and number as the release-notes heading. | `true` | false |
@@ -241,7 +247,7 @@ File selection and execution follow this order:
 3. The action reads the file once. If the file specifies a relative `WorkingDirectory`, the action resolves it from `github.workspace`, not from the file's directory.
 4. The action applies the defaults from `action.yml`, then the file values, then nonempty inputs. It runs in the resulting `WorkingDirectory` without selecting another settings file.
 
-Use the input names in the table as YAML keys, except `SettingsFilePath`, `ReleaseVersion`, and `CalculatedAt`.
+Use the input names in the table as YAML keys, except `SettingsFilePath` and `ReleasePlan`.
 The file must contain a YAML mapping.
 The action checks the defaults, the file values, and all nonempty inputs before GitHub-Script starts.
 It rejects unknown keys, null file values, and invalid values, even if a later input would override them.
@@ -291,9 +297,10 @@ These outputs are available only in Calculate mode. For example, read `steps.cal
 
 | Name | Description |
 | --- | --- |
-| `Decision` | `release` if the version is valid. `skip` for a valid `release:skip` decision. |
+| `Decision` | `release` if the version is valid. `skip` for a valid `release:skip` decision or a direct push without a matching merged pull request. |
 | `BumpSource` | The release label or settings layer that supplied the decision. |
 | `ReleaseVersion` | The calculated SemVer string without `VersionPrefix`. Empty for `skip`. |
+| `ReleasePlan` | The source-bound handoff to Publish. Empty for `skip`. |
 | `CalculatedAt` | The ISO 8601 UTC instant used to calculate a date-dependent prerelease. Empty for other results. |
 
 `Version` remains the GitHub module dependency input. It does not accept the calculated release version.
@@ -324,6 +331,5 @@ The caller job runs the composite action with `WhatIf: true`. These checks do no
 [automation-labels]: https://msx.no/docs/Ways-of-Working/Automation-Labels/#namespacing
 [release-decision-check]: https://msx.no/docs/Capabilities/release-management/design/#required-pre-merge-decision-check
 [fork-prerelease]: https://msx.no/docs/Capabilities/release-management/design/#prerelease-a-fork-contribution
-[push-rollout]: https://github.com/PSModule/Release-GHRepository/issues/108
 [consumer-upgrades]: https://msx.no/docs/Ways-of-Working/Consumer-Upgrades/
 [release-notes]: https://github.com/PSModule/Release-GHRepository/releases

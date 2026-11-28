@@ -20,11 +20,11 @@ Describe 'Resolving release settings from the candidate' {
         $workflow = @'
 name: Release
 on:
-  pull_request:
+  push:
     branches: [main]
-    types: [closed]
 jobs:
-  Release:
+  PublishStable:
+    if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@example
