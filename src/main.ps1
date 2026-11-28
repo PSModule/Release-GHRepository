@@ -29,41 +29,34 @@ param(
     [ValidateNotNull()]
     [PSCustomObject] $Settings,
 
-    # The exact unprefixed semantic version from Calculate, if supplied.
+    # The unchanged, source-bound ReleasePlan from Calculate.
     [Parameter()]
-    [string] $ReleaseVersion,
-
-    # The unchanged UTC timestamp from Calculate for a date-dependent prerelease.
-    [Parameter()]
-    [string] $CalculatedAt
+    [string] $ReleasePlan
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
 $planParameters = @{ Settings = $Settings }
-if ($ReleaseVersion) {
+if ($ReleasePlan) {
     if ($Settings.Mode -cne 'publish') {
-        throw 'ReleaseVersion requires Mode: publish.'
+        throw 'ReleasePlan requires Mode: publish.'
     }
-    $parsedVersion = $null
-    if (-not [semver]::TryParse($ReleaseVersion, [ref] $parsedVersion) -or $parsedVersion.ToString() -cne $ReleaseVersion) {
-        throw 'Invalid ReleaseVersion. Use an exact, unprefixed SemVer from Calculate.'
+    $fields = $ReleasePlan.Split('|')
+    if ($fields.Count -ne 2 -or $fields[0] -cnotmatch '\A[0-9A-F]{64}\z') {
+        throw 'Invalid ReleasePlan. Pass the unchanged output from Calculate.'
     }
-    $planParameters.ReleaseVersion = $ReleaseVersion
-}
-if ($CalculatedAt) {
-    if (-not $ReleaseVersion) {
-        throw 'CalculatedAt requires ReleaseVersion.'
+    $planParameters.PlanFingerprint = $fields[0]
+    if ($fields[1]) {
+        $calculationTime = [datetime]::MinValue
+        $parsedTime = [datetime]::TryParseExact(
+            $fields[1], 'o', [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref] $calculationTime
+        )
+        if (-not $parsedTime -or $calculationTime.Kind -ne [DateTimeKind]::Utc) {
+            throw 'Invalid ReleasePlan calculation time. Pass the unchanged output from Calculate.'
+        }
+        $planParameters.CalculationTime = $calculationTime
     }
-    $calculationTime = [datetime]::MinValue
-    $parsedTime = [datetime]::TryParseExact(
-        $CalculatedAt, 'o', [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref] $calculationTime
-    )
-    if (-not $parsedTime -or $calculationTime.Kind -ne [DateTimeKind]::Utc) {
-        throw 'Invalid CalculatedAt. Pass the original ISO 8601 UTC value from Calculate.'
-    }
-    $planParameters.CalculationTime = $calculationTime
 }
 
 $helperModulePath = Join-Path -Path $PSScriptRoot -ChildPath 'Release-GHRepository.Helpers.psm1'
@@ -89,7 +82,7 @@ LogGroup 'Loading libraries' {
 
 if ($Settings.Mode -ceq 'calculate') {
     $plan = & $planPath @planParameters
-    if ($env:PSMODULE_AUTO_RELEASE_CHECK_PUBLISHER -ceq 'true') {
+    if ($env:PSMODULE_AUTO_RELEASE_CHECK_PUBLISHER -ceq 'true' -and $env:GITHUB_EVENT_NAME -ceq 'pull_request') {
         $contextCheck = Join-Path -Path $PSScriptRoot -ChildPath 'Test-ReleaseDecisionContext.ps1'
         $null = & $contextCheck -CurrentPullRequest $plan.PullRequest
     }
@@ -97,6 +90,7 @@ if ($Settings.Mode -ceq 'calculate') {
     Set-GitHubOutput -Name BumpSource -Value $plan.ReleaseDecision.BumpSource
     if ($plan.Decision -ceq 'release') {
         Set-GitHubOutput -Name ReleaseVersion -Value $plan.ReleaseVersion
+        Set-GitHubOutput -Name ReleasePlan -Value $plan.ReleasePlan
         if ($plan.CalculatedAt) {
             Set-GitHubOutput -Name CalculatedAt -Value $plan.CalculatedAt
         }
@@ -110,8 +104,8 @@ $githubEvent = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($env:GITHUB
 $isPullRequest = $eventName -ceq 'pull_request'
 $isBranchPush = $eventName -ceq 'push' -and $githubEvent.deleted -ne $true -and $githubEvent.ref -cnotlike 'refs/tags/*'
 if (-not $isPullRequest -and -not $isBranchPush) {
-    if ($ReleaseVersion) {
-        throw 'ReleaseVersion was supplied, but this event is not eligible for publication.'
+    if ($ReleasePlan) {
+        throw 'ReleasePlan was supplied, but this event is not eligible for publication.'
     }
     Write-GitHubWarning 'This event is not eligible for publication or pull request cleanup.'
     return

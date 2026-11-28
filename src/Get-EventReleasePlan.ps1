@@ -7,7 +7,7 @@
     .DESCRIPTION
     Read the matching pull request and stable release baseline for Calculate
     and Publish. In Publish mode, check eligibility, an optional exact
-    version, and existing tags before any write.
+    source-bound handoff, and existing tags before any write.
 
     .EXAMPLE
     .\Get-EventReleasePlan.ps1 -Settings $releaseSettings
@@ -36,9 +36,9 @@ param(
     [Parameter()]
     [PSCustomObject] $GitHubEvent,
 
-    # The unprefixed version to validate for publication, if the caller supplied one.
+    # The unchanged Calculate fingerprint to verify before publication.
     [Parameter()]
-    [string] $ReleaseVersion,
+    [string] $PlanFingerprint,
 
     # The original UTC instant for an exact date-dependent version.
     [Parameter()]
@@ -175,8 +175,8 @@ if (-not [uri]::TryCreate($env:GITHUB_SERVER_URL, [UriKind]::Absolute, [ref] $se
 $publishing = $Settings.Mode -ceq 'publish'
 $closedPullRequest = $GitHubEvent.action -ceq 'closed' -or $GitHubEvent.pull_request.state -ceq 'closed'
 $cleanupOnly = $publishing -and $eventName -ceq 'pull_request' -and $closedPullRequest
-if ($cleanupOnly -and $ReleaseVersion) {
-    throw 'ReleaseVersion was supplied, but a closed pull request is not eligible for publication.'
+if ($cleanupOnly -and $PlanFingerprint) {
+    throw 'ReleasePlan was supplied, but a closed pull request is not eligible for publication.'
 }
 $readParameters = @{ Hostname = $server.Host }
 $shaPattern = '\A[0-9a-fA-F]{40}\z'
@@ -226,8 +226,8 @@ switch -CaseSensitive ($eventName) {
             }
         } elseif ($GitHubEvent.repository.fork) {
             if ($publishing) {
-                if ($ReleaseVersion) {
-                    throw 'ReleaseVersion was supplied, but a fork push is not eligible for publication to its upstream repository.'
+                if ($PlanFingerprint) {
+                    throw 'ReleasePlan was supplied, but a fork push is not eligible for publication to its upstream repository.'
                 }
                 return
             }
@@ -289,8 +289,8 @@ if ($number -eq 0) {
         $number = $matchesByNumber | Select-Object -First 1
     } elseif (-not $context.Stable) {
         if ($publishing) {
-            if ($ReleaseVersion) {
-                throw 'ReleaseVersion was supplied, but no open pull request matches this push. The event is not eligible for publication.'
+            if ($PlanFingerprint) {
+                throw 'ReleasePlan was supplied, but no open pull request matches this push. The event is not eligible for publication.'
             }
             return
         }
@@ -314,35 +314,51 @@ if ($number -gt 0) {
             -not (Test-ReleasePullRequest -PullRequest $pullRequest -Context $context)) {
             throw "Pull request $targetRepository#$number no longer matches the event repository, branch, and exact commit."
         }
-    }
-    if ($pullRequest.labels -isnot [array]) {
-        throw "GitHub did not return the current labels for pull request $targetRepository#$number."
-    }
-    $labels = foreach ($label in $pullRequest.labels) {
-        if ([string]::IsNullOrWhiteSpace($label.name)) {
-            throw "GitHub returned an invalid label for pull request $targetRepository#$number."
+        if ($pullRequest.labels -isnot [array]) {
+            throw "GitHub did not return the current labels for pull request $targetRepository#$number."
         }
-        $label.name
+        $labels = foreach ($label in $pullRequest.labels) {
+            if ([string]::IsNullOrWhiteSpace($label.name)) {
+                throw "GitHub returned an invalid label for pull request $targetRepository#$number."
+            }
+            $label.name
+        }
     }
 }
 
-$decisionParameters = @{
-    Labels            = $labels
-    DefaultBump       = $Settings.DefaultBump
-    DefaultBumpSource = $Settings.DefaultBumpSource
+$decision = if ($cleanupOnly -or ($context.Stable -and -not $pullRequest)) {
+    if ($PlanFingerprint) {
+        throw 'ReleasePlan cannot publish a stable release without an exact matching merged pull request.'
+    }
+    if (-not $cleanupOnly) {
+        Write-Warning 'No merged pull request matches the pushed commit. No stable release will be published.'
+    }
+    [PSCustomObject]@{
+        Bump               = 'None'
+        Prerelease         = $false
+        Skip               = $true
+        DefaultBumpApplied = $false
+        BumpSource         = if ($cleanupOnly) { 'pull-request-closed' } else { 'no-reviewed-pull-request' }
+    }
+} else {
+    $decisionParameters = @{
+        Labels            = $labels
+        DefaultBump       = $Settings.DefaultBump
+        DefaultBumpSource = $Settings.DefaultBumpSource
+    }
+    Resolve-ReleaseDecision @decisionParameters
 }
-$decision = Resolve-ReleaseDecision @decisionParameters
 Write-Information "Release bump source: [$($decision.BumpSource)]." -InformationAction Continue
 $eligible = if ($publishing -and -not $context.Stable) {
     Test-PrereleaseCreation -ReleaseDecision $decision -PullRequestClosed:$cleanupOnly
 } else {
     -not $decision.Skip
 }
-if ($ReleaseVersion -and -not $eligible) {
+if ($PlanFingerprint -and -not $eligible) {
     if ($decision.Skip) {
-        throw 'Do not supply ReleaseVersion with release:skip.'
+        throw 'Do not supply ReleasePlan with release:skip.'
     }
-    throw 'ReleaseVersion cannot publish a prerelease without release:prerelease on the pull request.'
+    throw 'ReleasePlan cannot publish a prerelease without release:prerelease on the pull request.'
 }
 
 $hasCalculationTime = $PSBoundParameters.ContainsKey('CalculationTime')
@@ -350,8 +366,8 @@ $usesDate = $eligible -and -not $context.Stable -and $Settings.DatePrereleaseFor
 if ($hasCalculationTime -and -not $usesDate) {
     throw 'CalculatedAt applies only to a date-dependent prerelease.'
 }
-if ($ReleaseVersion -and $usesDate -and -not $hasCalculationTime) {
-    throw 'CalculatedAt is required with ReleaseVersion for a date-dependent prerelease. Pass the original Calculate output.'
+if ($PlanFingerprint -and $usesDate -and -not $hasCalculationTime) {
+    throw 'ReleasePlan is missing its calculation time. Pass the unchanged output from Calculate.'
 }
 
 $planParameters = @{ ReleaseDecision = $decision; Settings = $Settings }
@@ -389,8 +405,37 @@ if ($eligible) {
     }
 }
 $versionPlan = if ($eligible -or $decision.Skip) { Get-ReleaseVersionPlan @planParameters }
-if ($ReleaseVersion -and $versionPlan.ReleaseVersion -cne $ReleaseVersion) {
-    throw "ReleaseVersion [$ReleaseVersion] does not match the current release plan [$($versionPlan.ReleaseVersion)]. Run Calculate again."
+$releasePlan = if ($eligible -and (-not $publishing -or $PlanFingerprint)) {
+    $policy = [ordered]@{}
+    foreach ($setting in ($Settings.PSObject.Properties | Sort-Object -Property Name)) {
+        if ($setting.Name -cnotin @('Mode', 'WhatIf')) {
+            $policy[$setting.Name] = $setting.Value
+        }
+    }
+    $supportedLabels = (Get-ReleaseLabelDefinition).Name
+    $snapshot = [ordered]@{
+        Hostname       = $server.Host
+        Repository     = $targetRepository
+        EventName      = $eventName
+        RunId          = $env:GITHUB_RUN_ID
+        Source         = $context
+        PullRequest    = $number
+        Labels         = @($labels | Where-Object { $_ -cin $supportedLabels } | Sort-Object -CaseSensitive)
+        Title          = $pullRequest.title
+        Body           = $pullRequest.body
+        Policy         = $policy
+        BumpSource     = $decision.BumpSource
+        Baseline       = $planParameters.BaselineTag
+        ReleaseVersion = $versionPlan.ReleaseVersion
+        CalculatedAt   = $versionPlan.CalculatedAt
+    }
+    # Keep the full PR text out of job outputs, but reject publication if it changes.
+    $json = ConvertTo-Json -InputObject $snapshot -Depth 6 -Compress
+    $fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($json)))
+    if ($PlanFingerprint -and $fingerprint -cne $PlanFingerprint) {
+        throw 'ReleasePlan does not match the current source, settings, or release inputs. Run Calculate again.'
+    }
+    "$fingerprint|$($versionPlan.CalculatedAt)"
 }
 
 $tagExists = $false
@@ -424,7 +469,7 @@ if ($publishing -and $eligible) {
             throw "Release tag [$tag] has no verifiable commit target."
         }
         $tagExists = $tagObject.sha -ieq $context.CommitSha
-        if (-not $tagExists -and ($ReleaseVersion -or $context.Stable -or $Settings.IncrementalPrerelease)) {
+        if (-not $tagExists -and ($PlanFingerprint -or $context.Stable -or $Settings.IncrementalPrerelease)) {
             throw "Release tag [$tag] does not point to the validated target [$($context.CommitSha)]."
         }
 
@@ -453,6 +498,7 @@ if ($publishing -and $eligible) {
 [PSCustomObject]@{
     Decision          = $versionPlan.Decision
     ReleaseVersion    = $versionPlan.ReleaseVersion
+    ReleasePlan       = $releasePlan
     TagVersion        = $versionPlan.TagVersion
     CalculatedAt      = $versionPlan.CalculatedAt
     ReleaseDecision   = $decision

@@ -47,7 +47,7 @@ function Get-ReleaseSettingSchema {
         throw 'The action release standards must be a mapping of setting definitions.'
     }
     $validTypes = @('Boolean', 'Text', 'Bump', 'DateTimeFormat', 'VersionConstraint', 'DirectoryPath', 'ReleaseMode', 'PullRequestSelector')
-    $runtimeInputs = @('SettingsFilePath', 'ReleaseVersion', 'CalculatedAt')
+    $runtimeInputs = @('SettingsFilePath', 'ReleasePlan')
     $settingNames = @($actionDefinition.inputs.Keys | Where-Object { $_ -notin $runtimeInputs })
     foreach ($name in $settingNames) {
         if ($metadata.Keys -notcontains $name) {

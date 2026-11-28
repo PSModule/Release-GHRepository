@@ -31,6 +31,12 @@ BeforeAll {
         $null = & $runActionStep
         (Get-GitHubOutput -AsHashtable).result
     }
+    $calculateForPublish = {
+        $env:PSMODULE_AUTO_RELEASE_INPUT_Mode = 'calculate'
+        $result = & $runCalculation
+        $env:PSMODULE_AUTO_RELEASE_INPUT_Mode = 'publish'
+        $result
+    }
     $expectFailure = {
         param([string] $Message)
 
@@ -58,13 +64,13 @@ Describe 'Release-GHRepository event release plans' {
             'GITHUB_EVENT_PATH'
             'GITHUB_OUTPUT'
             'GITHUB_REPOSITORY'
+            'GITHUB_RUN_ID'
             'GITHUB_SERVER_URL'
             'GITHUB_WORKSPACE'
             'PSMODULE_AUTO_RELEASE_ACTION_PATH'
             'PSMODULE_AUTO_RELEASE_INPUT_Mode'
             'PSMODULE_AUTO_RELEASE_INPUT_PullRequest'
-            'PSMODULE_AUTO_RELEASE_INPUT_ReleaseVersion'
-            'PSMODULE_AUTO_RELEASE_INPUT_CalculatedAt'
+            'PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan'
             'PSMODULE_AUTO_RELEASE_RESOLVED_SETTINGS'
             'PSMODULE_GITHUB_SCRIPT'
         ) + @($action.inputs.Keys | ForEach-Object { "PSMODULE_AUTO_RELEASE_INPUT_$_" })
@@ -83,6 +89,7 @@ Describe 'Release-GHRepository event release plans' {
         $env:GITHUB_EVENT_NAME = 'pull_request'
         $env:GITHUB_EVENT_PATH = Join-Path -Path $workspace -ChildPath 'event.json'
         $env:GITHUB_REPOSITORY = $targetRepository
+        $env:GITHUB_RUN_ID = '12345'
         $env:GITHUB_SERVER_URL = 'https://github.com'
         $env:GITHUB_WORKSPACE = $workspace
         $env:PSMODULE_AUTO_RELEASE_ACTION_PATH = $actionDirectory
@@ -99,7 +106,7 @@ Describe 'Release-GHRepository event release plans' {
         }
         $eventPullRequest = $currentPullRequest.Clone()
         $eventPullRequest.labels = @(@{ name = 'release:major' })
-        $githubEvent = @{ repository = $repository; pull_request = $eventPullRequest; number = 42 }
+        $githubEvent = @{ repository = $repository; pull_request = $eventPullRequest; number = 42; action = 'synchronize' }
         $push = @{ repository = $repository; ref = 'refs/heads/feature/calc'; after = $headSha; deleted = $false }
         $defaultPush = @{ repository = $repository; ref = 'refs/heads/trunk'; after = $mergeSha; deleted = $false }
         $openPages = , (, $currentPullRequest)
@@ -190,6 +197,18 @@ Describe 'Release-GHRepository event release plans' {
         $result.Decision | Should -BeExactly 'release'
         $result.BumpSource | Should -BeExactly 'release:minor'
         $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.1'
+        $result.ReleasePlan | Should -Not -BeNullOrEmpty
+    }
+
+    It 'uses the configured default for an unlabeled PR synchronize event' {
+        $currentPullRequest.labels = @()
+        $env:PSMODULE_AUTO_RELEASE_INPUT_DefaultBump = 'minor'
+
+        $result = & $runCalculation
+
+        $result.Decision | Should -BeExactly 'release'
+        $result.BumpSource | Should -BeExactly 'ActionInput'
+        $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.1'
     }
 
     It 'returns the UTC instant used to format a date-dependent prerelease' {
@@ -239,11 +258,13 @@ Describe 'Release-GHRepository event release plans' {
         $result.Decision | Should -BeExactly 'skip'
         $result.BumpSource | Should -BeExactly 'release:skip'
         $result.Keys | Should -Not -Contain 'ReleaseVersion'
+        $result.Keys | Should -Not -Contain 'ReleasePlan'
         Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[1] -ceq 'graphql' }
     }
 
     It 'requires a valid release decision: <Case>' -ForEach @(
-        @{ Case = 'no bump'; Labels = @('release:prerelease'); Message = '*No release bump*' }
+        @{ Case = 'no labels or default'; Labels = @(); Message = '*No release bump*' }
+        @{ Case = 'prerelease alone'; Labels = @('release:prerelease'); Message = '*No release bump*' }
         @{ Case = 'two bumps'; Labels = @('release:patch', 'release:major'); Message = '*Conflicting release bump labels*' }
         @{ Case = 'conflicting skip'; Labels = @('release:skip', 'release:minor'); Message = '*release:skip must not be combined*' }
     ) {
@@ -371,19 +392,21 @@ Describe 'Release-GHRepository event release plans' {
         Should -Invoke gh -Times 0 -Exactly
     }
 
-    It 'uses the configured bump on a direct default-branch push' {
+    It 'does not use a configured bump as authority for a direct default-branch push' {
         $env:GITHUB_EVENT_NAME = 'push'
         $githubEvent = $defaultPush
         $env:PSMODULE_AUTO_RELEASE_INPUT_DefaultBump = 'patch'
 
         $result = & $runCalculation
 
-        $result.Decision | Should -BeExactly 'release'
-        $result.ReleaseVersion | Should -BeExactly '2.0.4'
-        $result.Keys | Should -Not -Contain 'CalculatedAt'
+        $result.Decision | Should -BeExactly 'skip'
+        $result.BumpSource | Should -BeExactly 'no-reviewed-pull-request'
+        $result.Keys | Should -Not -Contain 'ReleaseVersion'
+        $result.Keys | Should -Not -Contain 'ReleasePlan'
+        Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[1] -ceq 'graphql' }
     }
 
-    It 'requires a configured bump when a default push has no exact merged PR' {
+    It 'does not borrow a decision from a PR merged at another commit' {
         $env:GITHUB_EVENT_NAME = 'push'
         $githubEvent = $defaultPush
         $currentPullRequest.state = 'closed'
@@ -391,7 +414,10 @@ Describe 'Release-GHRepository event release plans' {
         $currentPullRequest.merge_commit_sha = $headSha
         $associatedPages = , (, $currentPullRequest)
 
-        & $expectFailure -Message '*No release bump*'
+        $result = & $runCalculation
+
+        $result.Decision | Should -BeExactly 'skip'
+        $result.Keys | Should -Not -Contain 'ReleaseVersion'
     }
 
     It 'uses labels only from the PR merged to the exact default-branch push' {
@@ -413,6 +439,36 @@ Describe 'Release-GHRepository event release plans' {
         $result = & $runCalculation
 
         $result.ReleaseVersion | Should -BeExactly '2.1.0'
+    }
+
+    It 'uses a configured default for an exact merged PR with no labels' {
+        $env:GITHUB_EVENT_NAME = 'push'
+        $githubEvent = $defaultPush
+        $env:PSMODULE_AUTO_RELEASE_INPUT_DefaultBump = 'patch'
+        $currentPullRequest.state = 'closed'
+        $currentPullRequest.merged_at = '2026-01-03T00:00:00Z'
+        $currentPullRequest.merge_commit_sha = $mergeSha
+        $currentPullRequest.labels = @()
+        $associatedPages = , (, $currentPullRequest)
+
+        $result = & $runCalculation
+
+        $result.Decision | Should -BeExactly 'release'
+        $result.BumpSource | Should -BeExactly 'ActionInput'
+        $result.ReleaseVersion | Should -BeExactly '2.0.4'
+    }
+
+    It 'fails a stable push when the exact merged PR has no decision and there is no default' {
+        $env:GITHUB_EVENT_NAME = 'push'
+        $githubEvent = $defaultPush
+        $currentPullRequest.state = 'closed'
+        $currentPullRequest.merged_at = '2026-01-03T00:00:00Z'
+        $currentPullRequest.merge_commit_sha = $mergeSha
+        $currentPullRequest.labels = @()
+        $associatedPages = , (, $currentPullRequest)
+
+        & $expectFailure -Message '*No release bump*'
+        Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[1] -ceq 'graphql' }
     }
 
     It 'fails when merged PR association lookup fails even with a configured bump' {
@@ -477,13 +533,11 @@ Describe 'Release-GHRepository event release plans' {
             $githubEvent.action = 'opened'
         }
 
-        It 'publishes the Calculate output with the configured prefix at the exact PR head' {
-            $env:PSMODULE_AUTO_RELEASE_INPUT_Mode = 'calculate'
+        It 'publishes the Calculate plan with the configured prefix at the exact PR head' {
             $env:PSMODULE_AUTO_RELEASE_INPUT_VersionPrefix = 'product-'
-            $result = & $runCalculation
+            $result = & $calculateForPublish
             $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.1'
-            $env:PSMODULE_AUTO_RELEASE_INPUT_Mode = 'publish'
-            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleaseVersion = $result.ReleaseVersion
+            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $result.ReleasePlan
 
             $null = & $runActionStep
 
@@ -497,7 +551,7 @@ Describe 'Release-GHRepository event release plans' {
             }
         }
 
-        It 'calculates on demand with current PR labels when ReleaseVersion is omitted' {
+        It 'calculates on demand with current PR labels when ReleasePlan is omitted' {
             $eventPullRequest.labels = @(@{ name = 'release:patch' })
 
             $null = & $runActionStep
@@ -529,18 +583,15 @@ Describe 'Release-GHRepository event release plans' {
             }
         }
 
-        It 'replays the UTC Calculate output after midnight' {
+        It 'reuses the calculation time in the plan after midnight' {
             $clock = [datetime]::new(2026, 1, 3, 23, 59, 0, [DateTimeKind]::Utc)
             Mock Get-Date { $clock } -ParameterFilter { $AsUTC }
             $env:PSMODULE_AUTO_RELEASE_INPUT_DatePrereleaseFormat = 'yyyy-MM-dd'
-            $env:PSMODULE_AUTO_RELEASE_INPUT_Mode = 'calculate'
-            $result = & $runCalculation
+            $result = & $calculateForPublish
             $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.2026-01-03.1'
             $timestamp = [regex]::Match([IO.File]::ReadAllText($env:GITHUB_OUTPUT), '"CalculatedAt":\s*"([^"]+)"').Groups[1].Value
             $timestamp | Should -BeExactly '2026-01-03T23:59:00.0000000Z'
-            $env:PSMODULE_AUTO_RELEASE_INPUT_Mode = 'publish'
-            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleaseVersion = $result.ReleaseVersion
-            $env:PSMODULE_AUTO_RELEASE_INPUT_CalculatedAt = $timestamp
+            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $result.ReleasePlan
             $clock = $clock.AddMinutes(2)
 
             $null = & $runActionStep
@@ -552,30 +603,33 @@ Describe 'Release-GHRepository event release plans' {
         }
 
         It 'rejects <Case> before any repository writes' -ForEach @(
-            @{ Case = 'a prefixed version'; Version = 'v2.1.0-featurecalc.1'; Message = '*ReleaseVersion*unprefixed SemVer*' }
-            @{ Case = 'an invalid version'; Version = '2.1'; Message = '*ReleaseVersion*unprefixed SemVer*' }
-            @{ Case = 'a stable version on a PR'; Version = '2.1.0'; Message = '*ReleaseVersion*does not match*' }
-            @{ Case = 'a different bump'; Version = '2.0.4-featurecalc.1'; Message = '*ReleaseVersion*does not match*' }
-            @{ Case = 'changed labels'; Message = '*ReleaseVersion*does not match*' }
-            @{ Case = 'changed stable history'; Message = '*ReleaseVersion*does not match*' }
-            @{ Case = 'changed settings'; Message = '*ReleaseVersion*does not match*' }
+            @{ Case = 'a malformed plan'; Message = '*Invalid ReleasePlan*' }
+            @{ Case = 'changed labels'; Message = '*ReleasePlan*does not match*' }
+            @{ Case = 'changed stable history'; Message = '*ReleasePlan*does not match*' }
+            @{ Case = 'a changed prefix with the same version'; Message = '*ReleasePlan*does not match*' }
+            @{ Case = 'a new head with the same version'; Message = '*ReleasePlan*does not match*' }
+            @{ Case = 'edited notes with the same version'; Message = '*ReleasePlan*does not match*' }
+            @{ Case = 'another workflow run'; Message = '*ReleasePlan*does not match*' }
             @{ Case = 'a stale head'; Message = '*no longer matches*' }
             @{ Case = 'a PR without the publication label'; Message = '*release:prerelease*' }
-            @{ Case = 'a skipped PR'; Message = '*ReleaseVersion*release:skip*' }
-            @{ Case = 'a release request on a PR close'; Message = '*ReleaseVersion*not eligible*' }
-            @{ Case = 'a release request on manual dispatch'; Message = '*ReleaseVersion*not eligible*' }
+            @{ Case = 'a skipped PR'; Message = '*ReleasePlan*release:skip*' }
+            @{ Case = 'a release request on a PR close'; Message = '*ReleasePlan*not eligible*' }
+            @{ Case = 'a release request on manual dispatch'; Message = '*ReleasePlan*not eligible*' }
             @{ Case = 'an exact tag at a different SHA'; Message = '*tag*v2.1.0-featurecalc.1*target*' }
             @{ Case = 'an exact annotated tag'; Message = '*tag*v2.1.0-featurecalc.1*target*' }
             @{ Case = 'an unreadable tag'; Message = '*read*tag*v2.1.0-featurecalc.1*' }
             @{ Case = 'a malformed tag result'; Message = '*invalid reference*release tag*' }
-            @{ Case = 'a missing date timestamp'; Message = '*CalculatedAt*required*' }
-            @{ Case = 'a non-UTC timestamp'; Message = '*CalculatedAt*UTC*' }
         ) {
-            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleaseVersion = $Version ?? '2.1.0-featurecalc.1'
+            $result = & $calculateForPublish
+            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $result.ReleasePlan
             switch ($Case) {
+                'a malformed plan' { $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = '2.1.0-featurecalc.1' }
                 'changed labels' { $currentPullRequest.labels = @(@{ name = 'release:major' }, @{ name = 'release:prerelease' }) }
                 'changed stable history' { $latest.tagName = 'v2.1.0' }
-                'changed settings' { $env:PSMODULE_AUTO_RELEASE_INPUT_IncrementalPrerelease = 'false' }
+                'a changed prefix with the same version' { $env:PSMODULE_AUTO_RELEASE_INPUT_VersionPrefix = 'product-' }
+                'a new head with the same version' { $head.sha = $mergeSha }
+                'edited notes with the same version' { $currentPullRequest.body = 'Edited after Calculate.' }
+                'another workflow run' { $env:GITHUB_RUN_ID = '12346' }
                 'a stale head' {
                     $currentPullRequest.head = $head.Clone()
                     $currentPullRequest.head.sha = $mergeSha
@@ -600,11 +654,6 @@ Describe 'Release-GHRepository event release plans' {
                 }
                 'an unreadable tag' { $tagExitCode = 1 }
                 'a malformed tag result' { $tagReferences = @(@{ object = @{ sha = $headSha; type = 'commit' } }) }
-                'a missing date timestamp' { $env:PSMODULE_AUTO_RELEASE_INPUT_DatePrereleaseFormat = 'yyyy-MM-dd' }
-                'a non-UTC timestamp' {
-                    $env:PSMODULE_AUTO_RELEASE_INPUT_DatePrereleaseFormat = 'yyyy-MM-dd'
-                    $env:PSMODULE_AUTO_RELEASE_INPUT_CalculatedAt = '2026-01-03T02:05:06.0000000+01:00'
-                }
             }
 
             { & $runActionStep } | Should -Throw $Message
@@ -612,7 +661,8 @@ Describe 'Release-GHRepository event release plans' {
         }
 
         It 'does not confuse a longer ref with the exact version tag' {
-            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleaseVersion = '2.1.0-featurecalc.1'
+            $result = & $calculateForPublish
+            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $result.ReleasePlan
             $tagReferences = @(@{ ref = 'refs/tags/v2.1.0-featurecalc.10'; object = @{ sha = $mergeSha; type = 'commit' } })
 
             $null = & $runActionStep
@@ -629,7 +679,8 @@ Describe 'Release-GHRepository event release plans' {
         ) {
             $env:PSMODULE_AUTO_RELEASE_INPUT_IncrementalPrerelease = 'false'
             if ($Supplied) {
-                $env:PSMODULE_AUTO_RELEASE_INPUT_ReleaseVersion = '2.1.0-featurecalc'
+                $result = & $calculateForPublish
+                $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $result.ReleasePlan
             }
             $tag = 'v2.1.0-featurecalc'
             $existingSha = if ($SameTarget) { $headSha } else { $mergeSha }
@@ -665,62 +716,80 @@ Describe 'Release-GHRepository event release plans' {
             [IO.File]::ReadAllText($env:GITHUB_OUTPUT) | Should -BeExactly ''
         }
 
-        It 'uses the exact default-branch push and its matching merged PR, not the configured bump' {
+        It 'publishes the exact default-branch push and its merged PR decision in <Path> mode' -ForEach @(
+            @{ Path = 'single-step'; Staged = $false }
+            @{ Path = 'staged'; Staged = $true }
+        ) {
             $env:GITHUB_EVENT_NAME = 'push'
             $githubEvent = $defaultPush
             $env:PSMODULE_AUTO_RELEASE_INPUT_DefaultBump = 'patch'
             $currentPullRequest.state = 'closed'
             $currentPullRequest.merged_at = '2026-01-03T00:00:00Z'
             $currentPullRequest.merge_commit_sha = $mergeSha
+            $currentPullRequest.title = 'Pin the action and update the release labels'
+            $currentPullRequest.body = @'
+Replace the legacy labels.
+
+<details>
+<summary>Migration guide</summary>
+
+Pin the new action.
+
+</details>
+'@
             $unrelated = $currentPullRequest.Clone()
             $unrelated.number = 43
             $unrelated.merge_commit_sha = $headSha
             $associatedPages = , @($unrelated, $currentPullRequest)
-            $env:PSMODULE_AUTO_RELEASE_INPUT_Mode = 'calculate'
-            $result = & $runCalculation
-            $result.ReleaseVersion | Should -BeExactly '2.1.0'
-            $env:PSMODULE_AUTO_RELEASE_INPUT_Mode = 'publish'
-            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleaseVersion = $result.ReleaseVersion
+            if ($Staged) {
+                $result = & $calculateForPublish
+                $result.ReleaseVersion | Should -BeExactly '2.1.0'
+                $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $result.ReleasePlan
+            }
 
             $null = & $runActionStep
 
+            $expectedNotes = "# $($currentPullRequest.title) (#42)`n`n$($currentPullRequest.body)"
             Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
+                $notesIndex = [array]::IndexOf($args, '--notes')
+                $targetIndex = [array]::IndexOf($args, '--target')
                 $args[0] -ceq 'release' -and $args[1] -ceq 'create' -and $args -ccontains 'v2.1.0' -and
-                $args -ccontains $mergeSha -and $args -cnotcontains '--prerelease'
+                $targetIndex -ge 0 -and $args[$targetIndex + 1] -ceq $mergeSha -and $args -cnotcontains '--prerelease' -and
+                $notesIndex -ge 0 -and $args[$notesIndex + 1] -ceq $expectedNotes
             }
             Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[0] -cin @('label', 'pr') }
         }
 
-        It 'uses a configured bump for a direct push and honors WhatIf' {
+        It 'does not publish a direct push even when a default bump is configured' {
             $env:GITHUB_EVENT_NAME = 'push'
             $githubEvent = $defaultPush
             $env:PSMODULE_AUTO_RELEASE_INPUT_DefaultBump = 'patch'
-            $env:PSMODULE_AUTO_RELEASE_INPUT_WhatIf = 'true'
+            $null = & $runActionStep
 
-            $output = (& $runActionStep) -join "`n"
-
-            $output | Should -Match "release create v2\.0\.4 .+--target $mergeSha"
             & $expectNoRepositoryWrites
+            Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[1] -ceq 'graphql' }
         }
 
         It 'rejects <Case> for a push before any repository writes' -ForEach @(
-            @{ Case = 'a prerelease on a default-branch push'; Message = '*ReleaseVersion*does not match*' }
+            @{ Case = 'a PR plan on a default-branch push'; Message = '*ReleasePlan*does not match*' }
             @{ Case = 'a changed default branch'; Message = '*no longer matches the repository default branch*' }
-            @{ Case = 'a direct push without a default bump'; Message = '*No release bump*' }
-            @{ Case = 'a version on a push with no open PR'; Message = '*ReleaseVersion*not eligible*' }
+            @{ Case = 'a plan on a push with no matching merged PR'; Message = '*ReleasePlan*no*merged pull request*' }
+            @{ Case = 'a plan on a push with no open PR'; Message = '*ReleasePlan*not eligible*' }
         ) {
+            $result = & $calculateForPublish
+            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $result.ReleasePlan
             $env:GITHUB_EVENT_NAME = 'push'
             $githubEvent = $defaultPush
             $env:PSMODULE_AUTO_RELEASE_INPUT_DefaultBump = 'patch'
-            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleaseVersion = '2.0.4'
             switch ($Case) {
-                'a prerelease on a default-branch push' { $env:PSMODULE_AUTO_RELEASE_INPUT_ReleaseVersion = '2.0.4-featurecalc.1' }
-                'a changed default branch' { $liveDefaultBranch = 'renamed' }
-                'a direct push without a default bump' {
-                    $env:PSMODULE_AUTO_RELEASE_INPUT_DefaultBump = 'none'
-                    $env:PSMODULE_AUTO_RELEASE_INPUT_ReleaseVersion = $null
+                'a PR plan on a default-branch push' {
+                    $currentPullRequest.state = 'closed'
+                    $currentPullRequest.merged_at = '2026-01-03T00:00:00Z'
+                    $currentPullRequest.merge_commit_sha = $mergeSha
+                    $associatedPages = , (, $currentPullRequest)
                 }
-                'a version on a push with no open PR' {
+                'a changed default branch' { $liveDefaultBranch = 'renamed' }
+                'a plan on a push with no open PR' {
                     $githubEvent = $push
                     $openPages = , @()
                 }
@@ -730,11 +799,12 @@ Describe 'Release-GHRepository event release plans' {
             & $expectNoRepositoryWrites
         }
 
-        It 'does not publish a stable release on a merged PR close but still cleans its prerelease' {
+        It 'cleans a closed PR prerelease without a bump or a default' {
             $githubEvent.action = 'closed'
             $eventPullRequest.state = 'closed'
             $eventPullRequest.merged = $true
             $eventPullRequest.merge_commit_sha = $mergeSha
+            $eventPullRequest.labels = @()
             $releaseRecords += @{ tagName = 'v2.1.0-featurecalc.1'; isPrerelease = $true }
 
             $null = & $runActionStep
