@@ -42,21 +42,33 @@ The action completes label setup before it changes a release or tag.
 Push events do not change labels.
 
 The action publishes a prerelease for an open pull request with `release:prerelease`, or for a branch push that matches that pull request.
-The prerelease name uses the head branch name. The version tag points to the exact pull request head commit.
+The prerelease tag points to the exact pull request head commit.
+For example, pull request 42 from `feature/demo` can produce `v2.1.0-featuredemo-pr42.1`.
+The action removes nonalphanumeric characters from the branch name. If none remain, it uses `pr-42` as the series.
+The counter increases within the version core and pull request series, including when a prior release record is gone.
+If `DatePrereleaseFormat` is set, the date follows the counter.
+With `IncrementalPrerelease: false`, the action keeps one visible release record for that series and prefix. It still creates a new exact tag for a new version.
 
 Only a push to the default branch can publish a stable release. The version tag points to the exact pushed commit.
 The action requires a pull request that merged into that branch at that commit. It uses the labels of that pull request.
 A direct push without a matching merged pull request does not publish, even with a configured `DefaultBump`.
-The action does not move an existing stable version tag. After publication, it sets each enabled major or minor tag to the same commit.
+Its changes can be included in a later reviewed release.
+The action does not move an existing exact version tag. Protect exact version tags against modification and deletion in the repository rules.
+Moving major and minor aliases are off by default. After verified stable publication, each enabled alias points to the greatest completed version in its family.
 
 By default, the release notes start with the pull request title and number, followed by the full pull request description.
 Put release-specific upgrade instructions in that description.
 
-When the pull request closes, Publish does not create a release. If `AutoCleanup` is `true`, it deletes matching prereleases and their tags.
+Publish reserves the version at the exact source with an annotated tag. The annotation records the release decision, range, title, and notes.
+A retry after the tag exists uses that version and snapshot. It verifies an existing release rather than creating another one.
+If publication stopped after a stable reservation, resume the original source before you release later changes.
+Do not delete a stable release to withdraw it. An exact tag with no release record can be resumed as an incomplete publication.
+
+When the pull request closes, Publish does not create a release. If `AutoCleanup` is `true`, it deletes matching prerelease records and leaves their exact tags in place.
 Cleanup does not require a bump or skip label.
 
-For cleanup, the action finds the version number after `VersionPrefix`. It then matches the exact, case-sensitive identifier for the head branch.
-The prefix can be empty or contain hyphens. If you change the prefix, cleanup does not remove prereleases that use the previous prefix.
+Cleanup matches the exact, case-sensitive pull request series and the effective `VersionPrefix`.
+The prefix can be empty or contain hyphens. Cleanup does not remove records that use an earlier prefix or an older series format.
 
 The action uses [GitHub-Script](https://github.com/PSModule/GitHub-Script), which uses the workflow token by default.
 
@@ -103,6 +115,22 @@ If more than one matches, set `PullRequest` to the target `OWNER/REPO#NUMBER`. A
 On a default-branch push, Calculate returns a stable version only when a merged pull request at that exact commit supplies a release decision.
 Use the version from the push run, not the preview from the pull request run. A failed read, a stale pull request, or an invalid decision fails the run without outputs.
 
+### Cover earlier unpublished changes
+
+The stable release covers the first-parent changes after the greatest completed stable release. If there is no completed release, it covers the history from its start.
+If that range includes changes before the current pull request, review their combined compatibility impact and include them in the release notes.
+Put this line in the pull request description on its own:
+
+```html
+<!-- release-range: <published-source-sha>...<last-preceding-sha> -->
+```
+
+Use the full commit SHAs. The last preceding SHA is the last change in the range before the current pull request.
+Use `initial` in place of the published SHA for the first release.
+The marker identifies the reviewed range. It does not replace review approval.
+The bump must cover the highest known increment. For an earlier skip or change with no known bump, apply an explicit aggregate bump label.
+If a new publication changes the range, update the coverage evidence and run the decision check again.
+
 ### Publish after CI
 
 Choose one stable publisher. In both paths, make the publish job depend on successful CI and limit it to pushes to the default branch.
@@ -141,12 +169,16 @@ Require a nonempty `ReleasePlan` before invoking Publish so a missing output can
 
 Pass the plan unchanged. Publish checks the workflow run, source commit, release settings, supported labels, release history, and PR notes before it writes.
 If the plan no longer matches, the action fails instead of publishing with a different version or different notes.
+Run Calculate and CI again if the release inputs change. Calculate does not reserve a version. The durable reservation starts at the exact tag.
 Use `WhatIf: true` to preview either publish path.
+
+Serialize stable publish jobs with one repository-wide concurrency group. On GitHub.com, set `queue: max` on that group.
+Use the same group in each workflow that can publish to the stable channel. Do not put Plan or CI in the publication queue.
 
 [This repository's pipeline](.github/workflows/Release.yml) uses the staged path.
 Its read-only `Release decision` job checks the candidate merge on PRs, including forks and changes that affect only documentation, and the exact pushed commit on `main`.
 It reads literal inputs from the `PublishStable` job. If it cannot resolve the publisher or its settings, it fails.
-CI still runs when the decision is `skip`. The publisher waits for both jobs.
+CI still runs when the decision fails or returns `skip`. The publisher waits for both jobs.
 
 The decision result is advisory until branch policy requires a result for the current inputs.
 A label-only rerun does not invalidate an earlier pass on the same commit.
@@ -174,10 +206,6 @@ on:
       - labeled
       - unlabeled
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.base.ref }}
-  cancel-in-progress: false
-
 permissions: {}
 
 jobs:
@@ -185,6 +213,9 @@ jobs:
     if: >-
       ${{ github.event.pull_request.head.repo.full_name == github.repository
       && (github.event.action == 'closed' || contains(github.event.pull_request.labels.*.name, 'release:prerelease')) }}
+    concurrency:
+      group: release-pr-${{ github.event.pull_request.number }}
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: write # Create releases and tags
@@ -213,13 +244,13 @@ If you omit an input or supply `null` or an empty string, the action keeps the f
 | `Mode` | Use `calculate` for a read-only version or `publish` to create the release. | `publish` | false |
 | `PullRequest` | Select a pull request as `OWNER/REPO#NUMBER` for a branch push. Publish must run in the target repository. | `''` | false |
 | `ReleasePlan` | Use the unchanged plan from Calculate in the same workflow run. Omit it to calculate the version during Publish. | `''` | false |
-| `AutoCleanup` | Delete prereleases after the pull request closes. | `true` | false |
+| `AutoCleanup` | Delete prerelease records without removing their tags after the pull request closes. | `true` | false |
 | `SettingsFilePath` | Select the repository settings file before startup. | `.github\auto-release.yml` | false |
 | `DefaultBump` | Select the bump when no bump or skip label exists. Accepts exactly `none`, `patch`, `minor`, or `major` with case-sensitive matching. | `none` | false |
-| `CreateMajorTag` | Create or update the floating major tag after a stable release. | `true` | false |
-| `CreateMinorTag` | Create or update the floating minor tag after a stable release. | `true` | false |
+| `CreateMajorTag` | Create or update the moving major alias after verified stable publication. | `false` | false |
+| `CreateMinorTag` | Create or update the moving minor alias after verified stable publication. | `false` | false |
 | `DatePrereleaseFormat` | Append a [.NET date and time format](https://learn.microsoft.com/en-us/dotnet/standard/base-types/standard-date-and-time-format-strings) to prerelease versions. | `''` | false |
-| `IncrementalPrerelease` | Enable prerelease numbering. When false, replace a release at the same prerelease tag. A supplied `ReleasePlan` cannot move that tag to a different commit. | `true` | false |
+| `IncrementalPrerelease` | Keep all prerelease records until cleanup. When false, keep one visible record for the series and prefix. The exact tags remain in both cases. | `true` | false |
 | `UsePRTitleAsReleaseName` | Use the pull-request title as the GitHub Release name. | `false` | false |
 | `UsePRBodyAsReleaseNotes` | Use the pull-request body as release notes. | `true` | false |
 | `UsePRTitleAsNotesHeading` | Add the pull-request title and number as the release-notes heading. | `true` | false |
@@ -297,7 +328,7 @@ These outputs are available only in Calculate mode. For example, read `steps.cal
 
 | Name | Description |
 | --- | --- |
-| `Decision` | `release` if the version is valid. `skip` for a valid `release:skip` decision or a direct push without a matching merged pull request. |
+| `Decision` | `release` for a valid version. `skip` for a skip decision, a direct push, or a pushed source already covered by a later stable release. |
 | `BumpSource` | The release label or settings layer that supplied the decision. |
 | `ReleaseVersion` | The calculated SemVer string without `VersionPrefix`. Empty for `skip`. |
 | `ReleasePlan` | The source-bound handoff to Publish. Empty for `skip`. |
@@ -312,6 +343,9 @@ Read the [release notes][release-notes] for each applicable release after the on
 Apply only the changes that affect your repository. Update the action pin and make those changes in the same pull request.
 
 If your workflow relies on an automatic patch bump, set `DefaultBump: patch` in the settings file or action inputs.
+If it relies on a moving alias, set `CreateMajorTag: true` or `CreateMinorTag: true` for that alias.
+Update scripts that parse prerelease tags to use the pull request series and counter shown above.
+If active prerelease records use the old tag format, clean up those records before the switch. Do not remove protected exact tags.
 
 ## Contributing
 
