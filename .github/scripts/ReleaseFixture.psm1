@@ -498,15 +498,14 @@ function Find-ReleaseFixtureReport {
             $report['oracle'] -cne 'success') {
             throw "Fixture report must be verified and have a successful oracle. See $run."
         }
-        $readOnly = $Case.scenario -cin 'skip', 'missing-decision' -or ($Case.scenario -ceq 'ci-failure' -and $Case.event -ceq 'push')
-        $tagPattern = "\A$versionCore(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z"
         $tag = $report['tag']
-        if (-not $report.Contains('tag') -or ($null -ne $tag -and ($readOnly -or $tag -isnot [string] -or $tag -cnotmatch $tagPattern))) {
-            throw "Fixture report returned an invalid tag. See $run."
-        }
         $stableWrite = $Case.event -ceq 'push' -and $Case.scenario -cin 'staged', 'one-step', 'configured-default'
-        if ($stableWrite -and ($tag -isnot [string] -or $tag -cnotmatch "\A$versionCore\z")) {
-            throw "Fixture push report must include the published stable tag. See $run."
+        if ($stableWrite) {
+            if ($tag -isnot [string] -or $tag -cnotmatch "\A$versionCore\z") {
+                throw "Fixture push report must include the published stable tag. See $run."
+            }
+        } elseif (-not $report.Contains('tag') -or $null -ne $tag) {
+            throw "A non-publishing fixture report must have a null tag. See $run."
         }
         $report
         return

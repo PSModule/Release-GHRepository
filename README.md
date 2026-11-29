@@ -135,6 +135,8 @@ Maintainers can run **Fixture Test** from `main` in this repository after the
 3. After the squash merge, dispatch again with `fixture_pr`. The driver uses a read-only token and links the final run for the exact
    squash commit. It checks the bot's verification and oracle results, not the overall workflow status.
 
+The `staged`, `one-step`, and `configured-default` push reports must include a stable tag. All other reports must use `tag: null`.
+
 Finish or close the open fixture pull request before you start another case. If you merge it, verify its push report before you start
 another case. If fixture `main` is not at the greatest published stable release source, complete an explicit patch case such as `staged`
 before you start `configured-default` or `missing-decision`. The driver includes the exact stable-to-main range in the pull request notes.

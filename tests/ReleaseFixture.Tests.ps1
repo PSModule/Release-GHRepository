@@ -53,7 +53,7 @@ BeforeAll {
             verified     = $true
             oracle       = 'success'
             run          = $script:runUrl
-            tag          = 'v1.2.3-rc.1'
+            tag          = $null
         }
         foreach ($key in $Fields.Keys) {
             $report[$key] = $Fields[$key]
@@ -145,7 +145,7 @@ Describe 'Find-ReleaseFixtureReport' {
         )
         $result = Find-ReleaseFixtureReport -Comments $comments -Case $script:case
         $result.run | Should -BeExactly $script:runUrl
-        $result.tag | Should -BeExactly 'v1.2.3-rc.1'
+        ($null -eq $result.tag) | Should -BeTrue
     }
 
     It 'does not accept a report that copies the bot login with a different author ID' {
@@ -207,9 +207,21 @@ Describe 'Find-ReleaseFixtureReport' {
         { Find-ReleaseFixtureReport -Comments $comments -Case $script:case } | Should -Throw $ExpectedError
     }
 
-    It 'rejects a non-null tag for a skip case' {
-        $script:case.scenario = 'skip'
-        $comments = @(ConvertTo-TestReportComment -Fields @{ scenario = 'skip' })
+    It 'rejects a non-null tag in a <Name> report' -ForEach @(
+        @{ Name = 'pull request'; Scenario = 'staged'; Event = 'pull_request' }
+        @{ Name = 'preview push'; Scenario = 'preview'; Event = 'push' }
+        @{ Name = 'skip push'; Scenario = 'skip'; Event = 'push' }
+    ) {
+        $script:case.scenario = $Scenario
+        $script:case.event = $Event
+        $script:case.source = $script:squashSha
+        $comments = @(ConvertTo-TestReportComment -Fields @{
+                scenario     = $Scenario
+                event        = $Event
+                source       = $script:squashSha
+                testedSource = $script:squashSha
+                tag          = 'v1.2.3'
+            })
         { Find-ReleaseFixtureReport -Comments $comments -Case $script:case } | Should -Throw '*tag*'
     }
 
