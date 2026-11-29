@@ -18,10 +18,6 @@ on:
       - unlabeled
       - edited
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: false
-
 permissions: {}
 
 jobs:
@@ -47,6 +43,9 @@ jobs:
     if: >-
       ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
       && needs.Plan.outputs.Decision == 'release' }}
+    concurrency:
+      group: Release-GHRepository-stable
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: write  # Create the release and its tags
@@ -82,9 +81,12 @@ jobs:
       && (github.event.action == 'closed' || (github.event.action != 'edited'
       && needs.Plan.result == 'success' && needs.Plan.outputs.Decision == 'release' && needs.CI.result == 'success'
       && contains(github.event.pull_request.labels.*.name, 'release:prerelease'))) }}
+    concurrency:
+      group: Release-GHRepository-pr-${{ github.event.pull_request.number }}
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
-      contents: write  # Create prereleases and clean up their tags
+      contents: write  # Publish and remove prerelease records without changing their exact tags
       pull-requests: write  # Manage release labels and comment on pull requests
     steps:
       - name: Require the merge commit SHA

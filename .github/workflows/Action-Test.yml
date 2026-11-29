@@ -8,10 +8,6 @@ on:
   schedule:
     - cron: '0 0 * * *'
 
-concurrency:
-  group: ${{ github.workflow }}-tests-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions: {}
 
 jobs:
