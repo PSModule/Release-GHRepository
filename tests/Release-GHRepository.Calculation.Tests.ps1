@@ -37,6 +37,13 @@ BeforeAll {
         $env:PSMODULE_AUTO_RELEASE_INPUT_Mode = 'publish'
         $result
     }
+    $selectStablePush = {
+        $env:GITHUB_EVENT_NAME = 'push'
+        $currentPullRequest.state = 'closed'
+        $currentPullRequest.merged_at = '2026-01-03T00:00:00Z'
+        $currentPullRequest.merge_commit_sha = $mergeSha
+        $defaultPush
+    }
     $expectFailure = {
         param([string] $Message)
 
@@ -53,6 +60,10 @@ BeforeAll {
     }
     $headSha = '0123456789012345678901234567890123456789'
     $mergeSha = 'fedcba9876543210fedcba9876543210fedcba98'
+    $baseSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    $priorSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    $otherSha = 'cccccccccccccccccccccccccccccccccccccccc'
+    $gitPath = (Get-Command -Name git -CommandType Application | Select-Object -First 1).Source
     $targetRepository = 'example/project'
 }
 
@@ -99,10 +110,12 @@ Describe 'Release-GHRepository event release plans' {
 
         $repository = @{ full_name = $targetRepository; default_branch = 'trunk'; fork = $false }
         $head = @{ ref = 'feature/calc'; sha = $headSha; repo = @{ full_name = $targetRepository } }
-        $base = @{ ref = 'trunk'; repo = @{ full_name = $targetRepository } }
+        $base = @{ ref = 'trunk'; sha = $baseSha; repo = @{ full_name = $targetRepository } }
         $currentPullRequest = @{
             number = 42; state = 'open'; head = $head; base = $base
             labels = @(@{ name = 'release:minor' })
+            title  = 'Release the exact source'
+            body   = 'Original reviewed release notes.'
         }
         $eventPullRequest = $currentPullRequest.Clone()
         $eventPullRequest.labels = @(@{ name = 'release:major' })
@@ -111,32 +124,44 @@ Describe 'Release-GHRepository event release plans' {
         $defaultPush = @{ repository = $repository; ref = 'refs/heads/trunk'; after = $mergeSha; deleted = $false }
         $openPages = , (, $currentPullRequest)
         $associatedPages = , @()
-        $latest = @{ tagName = 'v2.0.3'; isDraft = $false; isPrerelease = $false }
-        $historyResponse = @{ data = @{ repository = @{ nameWithOwner = $targetRepository; latestRelease = $latest } } }
+        $latest = @{ tag_name = 'v2.0.3'; draft = $false; prerelease = $false }
+        $historyResponseInvalid = $false
         $historyExitCode = 0
         $lookupExitCode = 0
         $liveDefaultBranch = 'trunk'
         $tagExitCode = 0
         $tagReferences = @()
         $releaseRecords = @()
+        $comparison = @{
+            status            = 'ahead'
+            merge_base_commit = @{ sha = $baseSha }
+            total_commits     = 1
+            commits           = @(@{ sha = $mergeSha; parents = @(@{ sha = $baseSha }) })
+        }
+        $previousAssociations = , @()
+        $simulated = @{
+            annotations = @{}
+            refs        = @{}
+            releases    = @{}
+            writes      = [Collections.Generic.List[object]]::new()
+        }
+        $tagObjectSha = 'dddddddddddddddddddddddddddddddddddddddd'
+        $releaseCreateExitCode = 0
+        $unexpectedReleaseBody = $null
+        $unexpectedRefSha = $null
         $allowSimulatedWrites = $false
 
         # Simulate API responses so these tests need no token and cannot change a repository.
         Mock Install-PSResource {}
         Mock git {
-            if (-not $allowSimulatedWrites) {
-                throw 'Calculate must not run git.'
+            if ($args[0] -cne 'check-ref-format') {
+                throw 'The test must not run a mutating git command.'
             }
-            $global:LASTEXITCODE = 0
+            & $gitPath @args
         }
         Mock gh {
             $global:LASTEXITCODE = 0
-            if ($args[0] -ceq 'api' -and $args[1] -ceq 'graphql' -and
-                $args -contains 'owner=example' -and $args -contains 'name=project' -and
-                $args -clike 'query=query*latestRelease*') {
-                $global:LASTEXITCODE = $historyExitCode
-                ConvertTo-Json -InputObject $historyResponse -Depth 20 -Compress
-            } elseif ($args[0] -ceq 'api' -and $args -contains 'GET') {
+            if ($args[0] -ceq 'api' -and $args -contains 'GET') {
                 switch -Wildcard ($args[1]) {
                     "repos/$targetRepository/pulls/42" {
                         ConvertTo-Json -InputObject $currentPullRequest -Depth 20 -Compress
@@ -149,26 +174,106 @@ Describe 'Release-GHRepository event release plans' {
                         $global:LASTEXITCODE = $lookupExitCode
                         ConvertTo-Json -InputObject $associatedPages -Depth 20 -Compress
                     }
+                    "repos/$targetRepository/commits/$otherSha/pulls" {
+                        ConvertTo-Json -InputObject $associatedPages -Depth 20 -Compress
+                    }
+                    "repos/$targetRepository/commits/$priorSha/pulls" {
+                        ConvertTo-Json -InputObject $previousAssociations -Depth 20 -Compress
+                    }
+                    "repos/$targetRepository/commits/$baseSha/pulls" { '[[]]' }
+                    "repos/$targetRepository/commits" {
+                        ConvertTo-Json -InputObject (, @(@{ sha = $baseSha; parents = @() })) -Depth 20 -Compress
+                    }
+                    "repos/$targetRepository/compare/*" {
+                        ConvertTo-Json -InputObject (, $comparison) -Depth 20 -Compress
+                    }
                     "repos/$targetRepository" {
                         @{ full_name = $targetRepository; default_branch = $liveDefaultBranch } | ConvertTo-Json -Compress
                     }
                     "repos/$targetRepository/git/matching-refs/tags/*" {
                         $global:LASTEXITCODE = $tagExitCode
-                        ConvertTo-Json -InputObject $tagReferences -Depth 20 -Compress
+                        $tagName = [uri]::UnescapeDataString($args[1].Split('/')[-1])
+                        $refs = @($tagReferences) + @($simulated.refs.Values)
+                        if ($latest) {
+                            $refs += @{ ref = "refs/tags/$($latest.tag_name)"; object = @{ sha = $baseSha; type = 'commit' } }
+                        }
+                        ConvertTo-Json -InputObject @($refs | Where-Object { $_.ref -clike "refs/tags/$tagName*" }) -Depth 20 -Compress
+                    }
+                    "repos/$targetRepository/git/tags/*" {
+                        ConvertTo-Json -InputObject $simulated.annotations[$args[1].Split('/')[-1]] -Depth 20 -Compress
+                    }
+                    "repos/$targetRepository/releases/tags/*" {
+                        $tagName = [uri]::UnescapeDataString($args[1].Split('/')[-1])
+                        ConvertTo-Json -InputObject $simulated.releases[$tagName] -Depth 20 -Compress
+                    }
+                    "repos/$targetRepository/releases" {
+                        $global:LASTEXITCODE = $historyExitCode
+                        if ($historyResponseInvalid) {
+                            '{}'
+                        } else {
+                            $all = @($latest) + @($releaseRecords) + @($simulated.releases.Values)
+                            ConvertTo-Json -InputObject (, @($all | Where-Object { $_ })) -Depth 20 -Compress
+                        }
+                    }
+                    "repos/$targetRepository/tags" {
+                        $all = @(
+                            if ($latest) { @{ name = $latest.tag_name; commit = @{ sha = $baseSha } } }
+                            foreach ($ref in (@($tagReferences) + @($simulated.refs.Values))) {
+                                $sha = if ($ref.object.type -ceq 'tag') {
+                                    $simulated.annotations[$ref.object.sha].object.sha
+                                } else {
+                                    $ref.object.sha
+                                }
+                                @{ name = $ref.ref -creplace '\Arefs/tags/'; commit = @{ sha = $sha } }
+                            }
+                        )
+                        ConvertTo-Json -InputObject (, $all) -Depth 20 -Compress
                     }
                     default { throw "Unexpected GitHub read: gh $($args -join ' ')" }
                 }
-            } elseif ($args[0] -ceq 'repo' -and $args[1] -ceq 'view') {
-                '{"defaultBranchRef":{"name":"trunk"}}'
-            } elseif ($args[0] -ceq 'release' -and $args[1] -ceq 'list') {
-                ConvertTo-Json -InputObject $releaseRecords -Depth 20 -Compress
+            } elseif ($allowSimulatedWrites -and $args[0] -ceq 'api' -and $args -ccontains 'POST') {
+                $payloadPath = $args[[array]::IndexOf($args, '--input') + 1]
+                $payload = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($payloadPath)) -AsHashtable
+                $simulated.writes.Add([PSCustomObject]@{ Endpoint = $args[1]; Payload = $payload })
+                switch ($args[1]) {
+                    "repos/$targetRepository/git/tags" {
+                        $object = @{
+                            sha     = $tagObjectSha
+                            tag     = $payload.tag
+                            message = $payload.message
+                            object  = @{ sha = $payload.object; type = 'commit' }
+                        }
+                        $simulated.annotations[$tagObjectSha] = $object
+                        ConvertTo-Json -InputObject $object -Depth 20 -Compress
+                    }
+                    "repos/$targetRepository/git/refs" {
+                        $kind = if ($simulated.annotations.ContainsKey($payload.sha)) { 'tag' } else { 'commit' }
+                        $ref = @{ ref = $payload.ref; object = @{ sha = $unexpectedRefSha ?? $payload.sha; type = $kind } }
+                        $simulated.refs[$payload.ref] = $ref
+                        ConvertTo-Json -InputObject $ref -Depth 20 -Compress
+                    }
+                    default { throw "Unexpected GitHub write: gh $($args -join ' ')" }
+                }
             } elseif ($allowSimulatedWrites -and $args[0] -ceq 'release' -and $args[1] -ceq 'create') {
+                $global:LASTEXITCODE = $releaseCreateExitCode
+                if ($releaseCreateExitCode) {
+                    return
+                }
+                $notesIndex = [array]::IndexOf($args, '--notes-file')
+                $notes = if ($notesIndex -ge 0) {
+                    [IO.File]::ReadAllText($args[$notesIndex + 1])
+                } else {
+                    $args[[array]::IndexOf($args, '--notes') + 1]
+                }
+                $simulated.releases[$args[2]] = @{
+                    tag_name   = $args[2]
+                    draft      = $false
+                    prerelease = $args -ccontains '--prerelease'
+                    name       = $args[[array]::IndexOf($args, '--title') + 1]
+                    body       = $unexpectedReleaseBody ?? $notes
+                }
                 'https://github.com/example/project/releases/tag/test'
-            } elseif ($allowSimulatedWrites -and (
-                    $args[0] -cin @('label', 'pr') -or
-                    ($args[0] -ceq 'release' -and $args[1] -ceq 'delete') -or
-                    ($args[0] -ceq 'api' -and $args[1] -ceq "repos/$targetRepository/git/refs" -and $args -ccontains 'POST')
-                )) {
+            } elseif ($allowSimulatedWrites -and ($args[0] -cin @('label', 'pr') -or ($args[0] -ceq 'release' -and $args[1] -ceq 'delete'))) {
                 return
             } else {
                 throw "Unexpected GitHub command: gh $($args -join ' ')"
@@ -181,7 +286,7 @@ Describe 'Release-GHRepository event release plans' {
             [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
         }
         if (-not $allowSimulatedWrites) {
-            Should -Invoke git -Times 0 -Exactly
+            Should -Invoke git -Times 0 -Exactly -ParameterFilter { $args[0] -cne 'check-ref-format' }
             Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[0] -cne 'api' }
         }
     }
@@ -196,7 +301,7 @@ Describe 'Release-GHRepository event release plans' {
 
         $result.Decision | Should -BeExactly 'release'
         $result.BumpSource | Should -BeExactly 'release:minor'
-        $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.1'
+        $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc-pr42.1'
         $result.ReleasePlan | Should -Not -BeNullOrEmpty
     }
 
@@ -208,7 +313,23 @@ Describe 'Release-GHRepository event release plans' {
 
         $result.Decision | Should -BeExactly 'release'
         $result.BumpSource | Should -BeExactly 'ActionInput'
-        $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.1'
+        $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc-pr42.1'
+    }
+
+    It 'rejects an invalid version ref during Calculate, before any outputs or repository writes' {
+        $env:PSMODULE_AUTO_RELEASE_INPUT_VersionPrefix = 'invalid prefix-'
+
+        & $expectFailure -Message '*invalid release tag*'
+        & $expectNoRepositoryWrites
+    }
+
+    It 'advances the prerelease number past a retained tag even when its release record was removed' {
+        $tagReferences = @(@{ ref = 'refs/tags/v2.1.0-featurecalc-pr42.3'; object = @{ sha = $mergeSha; type = 'commit' } })
+
+        $result = & $runCalculation
+
+        $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc-pr42.4'
+        & $expectNoRepositoryWrites
     }
 
     It 'returns the UTC instant used to format a date-dependent prerelease' {
@@ -223,7 +344,7 @@ Describe 'Release-GHRepository event release plans' {
         $instant | Should -BeGreaterOrEqual $before
         $instant | Should -BeLessOrEqual ([datetime]::UtcNow)
         $date = $instant.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture)
-        $result.ReleaseVersion | Should -BeExactly "2.1.0-featurecalc.$date"
+        $result.ReleaseVersion | Should -BeExactly "2.1.0-featurecalc-pr42.1.$date"
     }
 
     It 'replays the same date-dependent version from a supplied UTC instant' {
@@ -245,8 +366,8 @@ Describe 'Release-GHRepository event release plans' {
 
         $plan = Get-ReleaseVersionPlan @planParameters
 
-        $plan.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.2026-01-03.1'
-        $plan.TagVersion.ToString() | Should -BeExactly 'product-2.1.0-featurecalc.2026-01-03.1'
+        $plan.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.1.2026-01-03'
+        $plan.TagVersion.ToString() | Should -BeExactly 'product-2.1.0-featurecalc.1.2026-01-03'
         $plan.CalculatedAt | Should -BeExactly $timestamp
     }
 
@@ -259,7 +380,7 @@ Describe 'Release-GHRepository event release plans' {
         $result.BumpSource | Should -BeExactly 'release:skip'
         $result.Keys | Should -Not -Contain 'ReleaseVersion'
         $result.Keys | Should -Not -Contain 'ReleasePlan'
-        Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[1] -ceq 'graphql' }
+        Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[1] -ceq "repos/$targetRepository/releases" }
     }
 
     It 'requires a valid release decision: <Case>' -ForEach @(
@@ -297,7 +418,7 @@ Describe 'Release-GHRepository event release plans' {
 
         $result = & $runCalculation
 
-        $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.1'
+        $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc-pr42.1'
     }
 
     It 'does not guess a feature push PR when <Case>' -ForEach @(
@@ -342,7 +463,7 @@ Describe 'Release-GHRepository event release plans' {
 
         $result = & $runCalculation
 
-        $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.1'
+        $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc-pr42.1'
         Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[1] -ceq "repos/$targetRepository/pulls" }
     }
 
@@ -358,7 +479,7 @@ Describe 'Release-GHRepository event release plans' {
 
         $result = & $runCalculation
 
-        $result.ReleaseVersion | Should -BeExactly '2.1.0-trunk.1'
+        $result.ReleaseVersion | Should -BeExactly '2.1.0-trunk-pr42.1'
     }
 
     It 'requires an explicit selector for a fork push' {
@@ -471,6 +592,48 @@ Describe 'Release-GHRepository event release plans' {
         Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[1] -ceq 'graphql' }
     }
 
+    It 'validates reviewed release coverage for accumulated changes: <Case>' -ForEach @(
+        @{
+            Case = 'missing coverage'; Marker = $false; Earlier = 'release:major'; Default = 'patch'; Label = 'release:patch'
+            Failure = '*reviewed coverage*'
+        }
+        @{
+            Case = 'insufficient bump'; Marker = $true; Earlier = 'release:major'; Default = 'patch'; Label = 'release:patch'
+            Failure = '*cannot cover*Major*#41*'
+        }
+        @{
+            Case = 'implicit bump after a skip'; Marker = $true; Earlier = 'release:skip'; Default = 'minor'; Label = $null
+            Failure = '*explicit aggregate release label*'
+        }
+        @{ Case = 'reviewed aggregate'; Marker = $true; Earlier = 'release:major'; Default = 'patch'; Label = 'release:major'; Failure = $null }
+    ) {
+        $githubEvent = & $selectStablePush
+        $associatedPages = , (, $currentPullRequest)
+        $currentPullRequest.labels = @($Label | Where-Object { $_ } | ForEach-Object { @{ name = $_ } })
+        $env:PSMODULE_AUTO_RELEASE_INPUT_DefaultBump = $Default
+        $comparison.total_commits = 2
+        $comparison.commits = @(
+            @{ sha = $priorSha; parents = @(@{ sha = $baseSha }) }
+            @{ sha = $mergeSha; parents = @(@{ sha = $priorSha }) }
+        )
+        $prior = $currentPullRequest.Clone()
+        $prior.number = 41
+        $prior.merge_commit_sha = $priorSha
+        $prior.labels = @(@{ name = $Earlier })
+        $previousAssociations = , (, $prior)
+        if ($Marker) {
+            $currentPullRequest.body += "`n<!-- release-range: $baseSha...$priorSha -->"
+        }
+
+        if ($Failure) {
+            & $expectFailure -Message $Failure
+        } else {
+            $result = & $runCalculation
+            $result.ReleaseVersion | Should -BeExactly '3.0.0'
+        }
+        & $expectNoRepositoryWrites
+    }
+
     It 'fails when merged PR association lookup fails even with a configured bump' {
         $env:GITHUB_EVENT_NAME = 'push'
         $githubEvent = $defaultPush
@@ -481,11 +644,26 @@ Describe 'Release-GHRepository event release plans' {
     }
 
     It 'uses the zero baseline only when the repository has no qualifying release' {
-        $historyResponse.data.repository.latestRelease = $null
+        $latest = $null
+        $currentPullRequest.body += "`n<!-- release-range: initial...$baseSha -->"
 
         $result = & $runCalculation
 
-        $result.ReleaseVersion | Should -BeExactly '0.1.0-featurecalc.1'
+        $result.ReleaseVersion | Should -BeExactly '0.1.0-featurecalc-pr42.1'
+    }
+
+    It 'uses the greatest stable version and not release listing order, prereleases, or aliases' {
+        $releaseRecords += @{ tag_name = 'v2.9.9'; prerelease = $false; draft = $false }
+        $releaseRecords += @{ tag_name = 'v8.0.0-rc.1'; prerelease = $true; draft = $false }
+        $tagReferences = @(
+            @{ ref = 'refs/tags/v2.9.9'; object = @{ sha = $baseSha; type = 'commit' } }
+            @{ ref = 'refs/tags/v8.0.0-rc.1'; object = @{ sha = $otherSha; type = 'commit' } }
+            @{ ref = 'refs/tags/v9'; object = @{ sha = $baseSha; type = 'commit' } }
+        )
+
+        $result = & $runCalculation
+
+        $result.ReleaseVersion | Should -BeExactly '2.10.0-featurecalc-pr42.1'
     }
 
     It 'returns an unprefixed version for a <TagCase>' -ForEach @(
@@ -493,17 +671,17 @@ Describe 'Release-GHRepository event release plans' {
         @{ TagCase = 'baseline from before a prefix change'; Prefix = 'v2.'; Tag = 'v2.0.3' }
     ) {
         $env:PSMODULE_AUTO_RELEASE_INPUT_VersionPrefix = $Prefix
-        $latest.tagName = $Tag
+        $latest.tag_name = $Tag
 
         $result = & $runCalculation
 
-        $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.1'
+        $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc-pr42.1'
     }
 
     It 'does not expose a decision or version when <Case>' -ForEach @(
         @{ Case = 'the history request fails'; Message = '*read release history*' }
-        @{ Case = 'the history response is missing its baseline field'; Message = '*invalid release history*' }
-        @{ Case = 'the baseline is not full SemVer'; Message = '*baseline*SemVer*' }
+        @{ Case = 'the history response is not a paginated list'; Message = '*invalid response for release history*' }
+        @{ Case = 'the published version has no exact tag'; Message = '*Published release*v2.9.9*has no exact tag*' }
         @{ Case = 'the configured date produces invalid SemVer'; Message = '*calculated*not valid SemVer*' }
         @{ Case = 'the default bump setting is invalid'; Message = '*Invalid DefaultBump*' }
         @{ Case = 'the mode is invalid'; Message = '*Invalid Mode*' }
@@ -511,8 +689,8 @@ Describe 'Release-GHRepository event release plans' {
     ) {
         switch ($Case) {
             'the history request fails' { $historyExitCode = 1 }
-            'the history response is missing its baseline field' { $historyResponse.data.repository.Remove('latestRelease') }
-            'the baseline is not full SemVer' { $latest.tagName = 'v2.0' }
+            'the history response is not a paginated list' { $historyResponseInvalid = $true }
+            'the published version has no exact tag' { $releaseRecords += @{ tag_name = 'v2.9.9'; prerelease = $false; draft = $false } }
             'the configured date produces invalid SemVer' { $env:PSMODULE_AUTO_RELEASE_INPUT_DatePrereleaseFormat = 'yyyy/MM' }
             'the default bump setting is invalid' { $env:PSMODULE_AUTO_RELEASE_INPUT_DefaultBump = 'Patch' }
             'the mode is invalid' { $env:PSMODULE_AUTO_RELEASE_INPUT_Mode = 'unknown' }
@@ -528,27 +706,24 @@ Describe 'Release-GHRepository event release plans' {
             $env:PSMODULE_AUTO_RELEASE_INPUT_Mode = 'publish'
             $currentPullRequest.labels = @(@{ name = 'release:minor' }, @{ name = 'release:prerelease' })
             $eventPullRequest.labels = $currentPullRequest.labels
-            $releaseRecords = @($latest.Clone())
-            $releaseRecords[0].isLatest = $true
             $githubEvent.action = 'opened'
         }
 
         It 'publishes the Calculate plan with the configured prefix at the exact PR head' {
             $env:PSMODULE_AUTO_RELEASE_INPUT_VersionPrefix = 'product-'
             $result = & $calculateForPublish
-            $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.1'
+            $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc-pr42.1'
             $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $result.ReleasePlan
 
             $null = & $runActionStep
 
             Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
-                $args[0] -ceq 'release' -and $args[1] -ceq 'create' -and $args -ccontains 'product-2.1.0-featurecalc.1' -and
+                $args[0] -ceq 'release' -and $args[1] -ceq 'create' -and $args -ccontains 'product-2.1.0-featurecalc-pr42.1' -and
                 $args -ccontains '--prerelease' -and $args -ccontains $headSha -and $args -ccontains "github.com/$targetRepository"
             }
-            Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
-                $args[0] -ceq 'api' -and $args -ccontains 'POST' -and
-                $args -ccontains 'ref=refs/tags/product-2.1.0-featurecalc.1' -and $args -ccontains "sha=$headSha"
-            }
+            $simulated.writes[0].Payload.object | Should -BeExactly $headSha
+            $simulated.writes[1].Payload.ref | Should -BeExactly 'refs/tags/product-2.1.0-featurecalc-pr42.1'
+            $simulated.writes[1].Payload.sha | Should -BeExactly $tagObjectSha
         }
 
         It 'calculates on demand with current PR labels when ReleasePlan is omitted' {
@@ -557,21 +732,23 @@ Describe 'Release-GHRepository event release plans' {
             $null = & $runActionStep
 
             Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
-                $args[0] -ceq 'release' -and $args[1] -ceq 'create' -and $args -ccontains 'v2.1.0-featurecalc.1' -and
+                $args[0] -ceq 'release' -and $args[1] -ceq 'create' -and $args -ccontains 'v2.1.0-featurecalc-pr42.1' -and
                 $args -ccontains $headSha
             }
         }
 
-        It 'does not write tags or releases for <Case> if label provisioning fails' -ForEach @(
-            @{ Case = 'a new prerelease'; Replacing = $false }
-            @{ Case = 'an unnumbered replacement'; Replacing = $true }
-        ) {
-            if ($Replacing) {
-                $env:PSMODULE_AUTO_RELEASE_INPUT_IncrementalPrerelease = 'false'
-                $tag = 'v2.1.0-featurecalc'
-                $tagReferences = @(@{ ref = "refs/tags/$tag"; object = @{ sha = $mergeSha; type = 'commit' } })
-                $releaseRecords += @{ tagName = $tag; isPrerelease = $true; isDraft = $false }
-            }
+        It 'reuses the same prerelease if its source is handled by both PR and branch push events' {
+            $null = & $runActionStep
+
+            $env:GITHUB_EVENT_NAME = 'push'
+            $githubEvent = $push
+            $null = & $runActionStep
+
+            @($simulated.refs.Keys) | Should -BeExactly 'refs/tags/v2.1.0-featurecalc-pr42.1'
+            Should -Invoke gh -Times 1 -Exactly -ParameterFilter { $args[0] -ceq 'release' -and $args[1] -ceq 'create' }
+        }
+
+        It 'does not write tags or releases if label provisioning fails' {
             Mock gh { $global:LASTEXITCODE = 1 } -ParameterFilter { $args[0] -ceq 'label' -and $args[1] -ceq 'create' }
 
             { & $runActionStep } | Should -Throw '*Failed to provision canonical label*'
@@ -588,7 +765,7 @@ Describe 'Release-GHRepository event release plans' {
             Mock Get-Date { $clock } -ParameterFilter { $AsUTC }
             $env:PSMODULE_AUTO_RELEASE_INPUT_DatePrereleaseFormat = 'yyyy-MM-dd'
             $result = & $calculateForPublish
-            $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc.2026-01-03.1'
+            $result.ReleaseVersion | Should -BeExactly '2.1.0-featurecalc-pr42.1.2026-01-03'
             $timestamp = [regex]::Match([IO.File]::ReadAllText($env:GITHUB_OUTPUT), '"CalculatedAt":\s*"([^"]+)"').Groups[1].Value
             $timestamp | Should -BeExactly '2026-01-03T23:59:00.0000000Z'
             $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $result.ReleasePlan
@@ -598,7 +775,7 @@ Describe 'Release-GHRepository event release plans' {
 
             Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
                 $args[0] -ceq 'release' -and $args[1] -ceq 'create' -and
-                $args -ccontains 'v2.1.0-featurecalc.2026-01-03.1' -and $args -ccontains $headSha
+                $args -ccontains 'v2.1.0-featurecalc-pr42.1.2026-01-03' -and $args -ccontains $headSha
             }
         }
 
@@ -615,17 +792,16 @@ Describe 'Release-GHRepository event release plans' {
             @{ Case = 'a skipped PR'; Message = '*ReleasePlan*release:skip*' }
             @{ Case = 'a release request on a PR close'; Message = '*ReleasePlan*not eligible*' }
             @{ Case = 'a release request on manual dispatch'; Message = '*ReleasePlan*not eligible*' }
-            @{ Case = 'an exact tag at a different SHA'; Message = '*tag*v2.1.0-featurecalc.1*target*' }
-            @{ Case = 'an exact annotated tag'; Message = '*tag*v2.1.0-featurecalc.1*target*' }
-            @{ Case = 'an unreadable tag'; Message = '*read*tag*v2.1.0-featurecalc.1*' }
-            @{ Case = 'a malformed tag result'; Message = '*invalid reference*release tag*' }
+            @{ Case = 'an exact version reserved at a different SHA'; Message = '*ReleasePlan*does not match*' }
+            @{ Case = 'an unreadable tag'; Message = '*read*tag*v2.1.0-featurecalc-pr42.1*' }
+            @{ Case = 'a malformed tag result'; Message = '*invalid or duplicate tag*' }
         ) {
             $result = & $calculateForPublish
             $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $result.ReleasePlan
             switch ($Case) {
                 'a malformed plan' { $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = '2.1.0-featurecalc.1' }
                 'changed labels' { $currentPullRequest.labels = @(@{ name = 'release:major' }, @{ name = 'release:prerelease' }) }
-                'changed stable history' { $latest.tagName = 'v2.1.0' }
+                'changed stable history' { $latest.tag_name = 'v2.1.0' }
                 'a changed prefix with the same version' { $env:PSMODULE_AUTO_RELEASE_INPUT_VersionPrefix = 'product-' }
                 'a new head with the same version' { $head.sha = $mergeSha }
                 'edited notes with the same version' { $currentPullRequest.body = 'Edited after Calculate.' }
@@ -646,63 +822,43 @@ Describe 'Release-GHRepository event release plans' {
                     $env:GITHUB_EVENT_NAME = 'workflow_dispatch'
                     $githubEvent = @{ repository = $repository }
                 }
-                'an exact tag at a different SHA' {
-                    $tagReferences = @(@{ ref = 'refs/tags/v2.1.0-featurecalc.1'; object = @{ sha = $mergeSha; type = 'commit' } })
+                'an exact version reserved at a different SHA' {
+                    $tagReferences = @(@{ ref = 'refs/tags/v2.1.0-featurecalc-pr42.1'; object = @{ sha = $mergeSha; type = 'commit' } })
                 }
-                'an exact annotated tag' {
-                    $tagReferences = @(@{ ref = 'refs/tags/v2.1.0-featurecalc.1'; object = @{ sha = $headSha; type = 'tag' } })
+                'an unreadable tag' {
+                    $tagReferences = @(@{ ref = 'refs/tags/v2.1.0-featurecalc-pr42.1'; object = @{ sha = $headSha; type = 'commit' } })
+                    $tagExitCode = 1
                 }
-                'an unreadable tag' { $tagExitCode = 1 }
-                'a malformed tag result' { $tagReferences = @(@{ object = @{ sha = $headSha; type = 'commit' } }) }
+                'a malformed tag result' { $tagReferences = @(@{ ref = 'refs/tags/v2.1.0-featurecalc-pr42.1' }) }
             }
 
             { & $runActionStep } | Should -Throw $Message
             & $expectNoRepositoryWrites
         }
 
-        It 'does not confuse a longer ref with the exact version tag' {
-            $result = & $calculateForPublish
-            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $result.ReleasePlan
-            $tagReferences = @(@{ ref = 'refs/tags/v2.1.0-featurecalc.10'; object = @{ sha = $mergeSha; type = 'commit' } })
-
-            $null = & $runActionStep
-
-            Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
-                $args[0] -ceq 'release' -and $args[1] -ceq 'create' -and $args -ccontains 'v2.1.0-featurecalc.1'
-            }
-        }
-
-        It 'enforces the target when replacing an unnumbered prerelease: <Case>' -ForEach @(
-            @{ Case = 'same target with exact input'; Supplied = $true; SameTarget = $true }
-            @{ Case = 'different target without exact input'; Supplied = $false; SameTarget = $false }
-            @{ Case = 'different target with exact input'; Supplied = $true; SameTarget = $false }
-        ) {
+        It 'keeps one visible prerelease without moving or deleting an exact tag' {
             $env:PSMODULE_AUTO_RELEASE_INPUT_IncrementalPrerelease = 'false'
-            if ($Supplied) {
-                $result = & $calculateForPublish
-                $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $result.ReleasePlan
-            }
-            $tag = 'v2.1.0-featurecalc'
-            $existingSha = if ($SameTarget) { $headSha } else { $mergeSha }
-            $tagReferences = @(@{ ref = "refs/tags/$tag"; object = @{ sha = $existingSha; type = 'commit' } })
-            $releaseRecords += @{ tagName = $tag; isPrerelease = $true; isDraft = $false }
-
-            if ($Supplied -and -not $SameTarget) {
-                { & $runActionStep } | Should -Throw '*Release tag*v2.1.0-featurecalc*validated target*'
-                & $expectNoRepositoryWrites
-                return
-            }
+            $tag = 'v2.1.0-featurecalc-pr42.10'
+            $tagReferences = @(@{ ref = "refs/tags/$tag"; object = @{ sha = $mergeSha; type = 'commit' } })
+            $releaseRecords += @{ tag_name = $tag; prerelease = $true; draft = $false }
 
             $null = & $runActionStep
 
             Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
                 $args[0] -ceq 'release' -and $args[1] -ceq 'delete' -and $args -ccontains $tag -and
-                ($args -ccontains '--cleanup-tag') -eq (-not $SameTarget)
+                $args -cnotcontains '--cleanup-tag'
             }
             Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
-                $args[0] -ceq 'release' -and $args[1] -ceq 'create' -and $args -ccontains $tag -and
+                $args[0] -ceq 'release' -and $args[1] -ceq 'create' -and $args -ccontains 'v2.1.0-featurecalc-pr42.11' -and
                 $args -ccontains '--verify-tag' -and $args -ccontains $headSha
             }
+        }
+
+        It 'keeps fork pull requests read-only even when the caller can write' {
+            $head.repo = @{ full_name = 'contributor/project' }
+
+            { & $runActionStep } | Should -Throw '*Publish cannot write for a fork pull request*'
+            & $expectNoRepositoryWrites
         }
 
         It 'skips publication without a version and without release history' {
@@ -737,6 +893,7 @@ Pin the new action.
 
 </details>
 '@
+            $currentPullRequest.body += "`n`n" + ('Use the exact source pin in the caller workflow. ' * 850) + "`n$([char]0x00E9)"
             $unrelated = $currentPullRequest.Clone()
             $unrelated.number = 43
             $unrelated.merge_commit_sha = $headSha
@@ -751,13 +908,34 @@ Pin the new action.
 
             $expectedNotes = "# $($currentPullRequest.title) (#42)`n`n$($currentPullRequest.body)"
             Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
-                $notesIndex = [array]::IndexOf($args, '--notes')
                 $targetIndex = [array]::IndexOf($args, '--target')
                 $args[0] -ceq 'release' -and $args[1] -ceq 'create' -and $args -ccontains 'v2.1.0' -and
                 $targetIndex -ge 0 -and $args[$targetIndex + 1] -ceq $mergeSha -and $args -cnotcontains '--prerelease' -and
-                $notesIndex -ge 0 -and $args[$notesIndex + 1] -ceq $expectedNotes
+                $args -ccontains '--notes-file' -and $args -cnotcontains '--notes'
             }
+            $simulated.releases['v2.1.0'].body | Should -BeExactly $expectedNotes
             Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[0] -cin @('label', 'pr') }
+        }
+
+        It 'does not publish a release when GitHub reports a different reservation' {
+            $githubEvent = & $selectStablePush
+            $associatedPages = , (, $currentPullRequest)
+            $unexpectedRefSha = $otherSha
+
+            { & $runActionStep } | Should -Throw '*expected release tag*v2.1.0*'
+
+            $simulated.releases.Count | Should -Be 0
+        }
+
+        It 'does not update moving aliases if the published notes differ from the reservation' {
+            $githubEvent = & $selectStablePush
+            $associatedPages = , (, $currentPullRequest)
+            $env:PSMODULE_AUTO_RELEASE_INPUT_CreateMajorTag = 'true'
+            $unexpectedReleaseBody = 'Unrelated release notes'
+
+            { & $runActionStep } | Should -Throw '*Published release*v2.1.0*does not match*'
+
+            @($simulated.refs.Keys) | Should -BeExactly 'refs/tags/v2.1.0'
         }
 
         It 'does not publish a direct push even when a default bump is configured' {
@@ -768,6 +946,66 @@ Pin the new action.
 
             & $expectNoRepositoryWrites
             Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[1] -ceq 'graphql' }
+        }
+
+        It 'replays the same stable source without allocating another version after the release completes' {
+            $githubEvent = & $selectStablePush
+            $associatedPages = , (, $currentPullRequest)
+            $first = & $calculateForPublish
+            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $first.ReleasePlan
+            $null = & $runActionStep
+
+            $currentPullRequest.labels = @(@{ name = 'release:major' })
+            $currentPullRequest.title = 'Edited after publication'
+            $currentPullRequest.body = 'Do not publish this edit.'
+            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = ''
+            $retry = & $calculateForPublish
+            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $retry.ReleasePlan
+            $output = (& $runActionStep) -join "`n"
+
+            $first.ReleaseVersion | Should -BeExactly '2.1.0'
+            $retry.ReleaseVersion | Should -BeExactly $first.ReleaseVersion
+            $retry.ReleasePlan | Should -BeExactly $first.ReleasePlan
+            $output | Should -Match 'already published'
+            @($simulated.refs.Keys) | Should -BeExactly 'refs/tags/v2.1.0'
+            Should -Invoke gh -Times 1 -Exactly -ParameterFilter { $args[0] -ceq 'release' -and $args[1] -ceq 'create' }
+        }
+
+        It 'blocks a later source behind a partial release, then resumes the original version and notes' {
+            $githubEvent = & $selectStablePush
+            $associatedPages = , (, $currentPullRequest)
+            $first = & $calculateForPublish
+            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $first.ReleasePlan
+            $releaseCreateExitCode = 1
+            { & $runActionStep } | Should -Throw '*Failed to create release*v2.1.0*'
+
+            $githubEvent.after = $otherSha
+            $currentPullRequest.merge_commit_sha = $otherSha
+            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = ''
+            { & $runActionStep } | Should -Throw '*Stable release*v2.1.0*incomplete*'
+
+            $githubEvent.after = $mergeSha
+            $currentPullRequest.merge_commit_sha = $mergeSha
+            $currentPullRequest.body = 'Edited after tag reservation.'
+            $currentPullRequest.labels = @()
+            $env:PSMODULE_AUTO_RELEASE_INPUT_ReleasePlan = $first.ReleasePlan
+            $releaseCreateExitCode = 0
+            $null = & $runActionStep
+
+            $simulated.writes.Count | Should -Be 2
+            $simulated.releases['v2.1.0'].body | Should -BeExactly "# Release the exact source (#42)`n`nOriginal reviewed release notes."
+        }
+
+        It 'does not publish an older push if a later release already covers it' {
+            $githubEvent = & $selectStablePush
+            $associatedPages = , (, $currentPullRequest)
+            $comparison.status = 'behind'
+            $comparison.merge_base_commit.sha = $mergeSha
+            $comparison.commits = @()
+
+            $null = & $runActionStep
+
+            & $expectNoRepositoryWrites
         }
 
         It 'rejects <Case> for a push before any repository writes' -ForEach @(
@@ -805,17 +1043,31 @@ Pin the new action.
             $eventPullRequest.merged = $true
             $eventPullRequest.merge_commit_sha = $mergeSha
             $eventPullRequest.labels = @()
-            $releaseRecords += @{ tagName = 'v2.1.0-featurecalc.1'; isPrerelease = $true }
+            $currentPullRequest.state = 'closed'
+            $releaseRecords += @{ tag_name = 'v2.1.0-featurecalc-pr42.1'; prerelease = $true; draft = $false }
+            $releaseRecords += @{ tag_name = 'v2.1.0-featurecalc-pr43.1'; prerelease = $true; draft = $false }
 
             $null = & $runActionStep
 
             Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
-                $args[0] -ceq 'release' -and $args[1] -ceq 'delete' -and $args -ccontains 'v2.1.0-featurecalc.1'
+                $args[0] -ceq 'release' -and $args[1] -ceq 'delete' -and $args -ccontains 'v2.1.0-featurecalc-pr42.1' -and
+                $args -cnotcontains '--cleanup-tag'
+            }
+            Should -Invoke gh -Times 0 -Exactly -ParameterFilter {
+                $args[0] -ceq 'release' -and $args[1] -ceq 'delete' -and $args -ccontains 'v2.1.0-featurecalc-pr43.1'
             }
             Should -Invoke gh -Times 0 -Exactly -ParameterFilter {
                 $args[0] -ceq 'release' -and $args[1] -ceq 'create'
             }
             Should -Invoke git -Times 0 -Exactly
+        }
+
+        It 'does not clean up a prerelease after its pull request was reopened' {
+            $githubEvent.action = 'closed'
+            $eventPullRequest.state = 'closed'
+
+            { & $runActionStep } | Should -Throw '*no longer matches the event repository, state*'
+            & $expectNoRepositoryWrites
         }
     }
 }

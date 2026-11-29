@@ -23,7 +23,7 @@ inputs:
     required: false
   AutoCleanup:
     description: >-
-      Delete pull-request prereleases and their tags after the pull request closes.
+      Remove pull-request prerelease records after the pull request closes. Retain the exact version tags.
       Effective standard default: true.
     required: false
   SettingsFilePath:
@@ -41,12 +41,12 @@ inputs:
   CreateMajorTag:
     description: >-
       Control whether to create or update a major tag after a stable release.
-      Effective standard default: true.
+      Effective standard default: false.
     required: false
   CreateMinorTag:
     description: >-
       Control whether to create or update a minor tag after a stable release.
-      Effective standard default: true.
+      Effective standard default: false.
     required: false
   DatePrereleaseFormat:
     description: >-
@@ -55,7 +55,7 @@ inputs:
     required: false
   IncrementalPrerelease:
     description: >-
-      Automatically increment the prerelease number; when false, keep one prerelease for the branch.
+      Keep previous prerelease records. When false, keep one record per pull request. Exact tags always increment.
       Effective standard default: true.
     required: false
   UsePRTitleAsReleaseName:
@@ -138,8 +138,8 @@ runs:
           PullRequest: { Type: PullRequestSelector, Default: '', Phase: Release }
           AutoCleanup: { Type: Boolean, Default: true, Phase: Release }
           DefaultBump: { Type: Bump, Default: none, Phase: Release }
-          CreateMajorTag: { Type: Boolean, Default: true, Phase: Release }
-          CreateMinorTag: { Type: Boolean, Default: true, Phase: Release }
+          CreateMajorTag: { Type: Boolean, Default: false, Phase: Release }
+          CreateMinorTag: { Type: Boolean, Default: false, Phase: Release }
           DatePrereleaseFormat: { Type: DateTimeFormat, Default: '', Phase: Release }
           IncrementalPrerelease: { Type: Boolean, Default: true, Phase: Release }
           UsePRTitleAsReleaseName: { Type: Boolean, Default: false, Phase: Release }

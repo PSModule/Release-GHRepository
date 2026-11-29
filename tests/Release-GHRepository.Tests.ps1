@@ -13,6 +13,7 @@ BeforeAll {
     $planPath = Join-Path -Path $PSScriptRoot -ChildPath '..\src\Get-EventReleasePlan.ps1'
     $bootstrapPath = Join-Path -Path $PSScriptRoot -ChildPath '..\src\Initialize-ReleaseConfiguration.ps1'
     $helperPath = Join-Path -Path $PSScriptRoot -ChildPath '..\src\Release-GHRepository.Helpers.psm1'
+    $statePath = Join-Path -Path $PSScriptRoot -ChildPath '..\src\Release-GHRepository.State.ps1'
     $actionPath = Join-Path -Path $PSScriptRoot -ChildPath '..\action.yml'
     $actionDefinition = ConvertFrom-Yaml -Yaml (Get-Content -LiteralPath $actionPath -Raw)
     $readBootstrapOutputs = {
@@ -365,6 +366,7 @@ Describe 'Release-GHRepository caller compatibility' {
         $settingsFileName = 'settings [custom path] {0}.yml' -f [guid]::NewGuid().ToString('N')
         $env:PSMODULE_AUTO_RELEASE_INPUT_SettingsFilePath = Join-Path -Path $TestDrive -ChildPath $settingsFileName
         $env:PSMODULE_AUTO_RELEASE_INPUT_WhatIf = 'true'
+        $baseSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         $githubEvent = @{
             action       = 'opened'
             repository   = @{ full_name = $env:GITHUB_REPOSITORY; default_branch = 'main'; fork = $false }
@@ -374,14 +376,14 @@ Describe 'Release-GHRepository caller compatibility' {
                 body   = $authoredBody
                 merged = $false
                 state  = 'open'
-                base   = @{ ref = 'main'; repo = @{ full_name = $env:GITHUB_REPOSITORY } }
+                base   = @{ ref = 'main'; sha = $baseSha; repo = @{ full_name = $env:GITHUB_REPOSITORY } }
                 head   = @{ ref = 'feature/caller'; sha = $headSha; repo = @{ full_name = $env:GITHUB_REPOSITORY } }
                 labels = @()
             }
         }
         $githubEvent | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $env:GITHUB_EVENT_PATH
 
-        $releaseRecordsJson = '[{"tagName":"v2.0.3","isLatest":true,"isPrerelease":false}]'
+        $releaseRecords = @(@{ tag_name = 'v2.0.3'; draft = $false; prerelease = $false })
         $simulateLabelWrites = $false
         Mock Install-PSResource {}
         Mock Write-GitHubNotice {}
@@ -396,14 +398,18 @@ Describe 'Release-GHRepository caller compatibility' {
             if ($args[0] -ceq 'api' -and $args[1] -ceq 'repos/example/repository/pulls/42') {
                 $eventRecord = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($env:GITHUB_EVENT_PATH))
                 ConvertTo-Json -InputObject $eventRecord.pull_request -Depth 20 -Compress
-            } elseif ($args[0] -ceq 'api' -and $args[1] -ceq 'graphql') {
-                $stable = @{ tagName = 'v2.0.3'; isDraft = $false; isPrerelease = $false }
-                $history = @{ data = @{ repository = @{ nameWithOwner = 'example/repository'; latestRelease = $stable } } }
-                ConvertTo-Json -InputObject $history -Depth 5 -Compress
-            } elseif ($args[0] -ceq 'api' -and $args[1] -clike 'repos/example/repository/git/matching-refs/tags/*') {
-                '[]'
-            } elseif ($args[0] -eq 'release' -and $args[1] -eq 'list') {
-                $releaseRecordsJson
+            } elseif ($args[0] -ceq 'api' -and $args[1] -ceq 'repos/example/repository/releases' -and $args -ccontains 'GET') {
+                ConvertTo-Json -InputObject (, $releaseRecords) -Depth 10 -Compress
+            } elseif ($args[0] -ceq 'api' -and $args[1] -ceq 'repos/example/repository/tags') {
+                ConvertTo-Json -InputObject (, @(@{ name = 'v2.0.3'; commit = @{ sha = $baseSha } })) -Depth 10 -Compress
+            } elseif ($args[0] -ceq 'api' -and $args[1] -ceq "repos/example/repository/compare/$baseSha...$squashCommitSha") {
+                $comparison = @{
+                    status            = 'ahead'
+                    merge_base_commit = @{ sha = $baseSha }
+                    total_commits     = 1
+                    commits           = @(@{ sha = $squashCommitSha; parents = @(@{ sha = $baseSha }) })
+                }
+                ConvertTo-Json -InputObject (, $comparison) -Depth 10 -Compress
             } elseif ($simulateLabelWrites -and $args[0] -eq 'label' -and $args[1] -eq 'create') {
                 return
             } else {
@@ -434,8 +440,8 @@ Describe 'Release-GHRepository caller compatibility' {
         $output | Should -Match 'Bump source:\s+\[release:patch\]'
         $output | Should -Match 'Auto cleanup enabled:\s+\[True\]'
         $output | Should -Match 'Use PR body as release notes:\s+\[True\]'
-        $output | Should -Match 'gh release create v2\.0\.4-featurecaller\.1 '
-        $output.Contains($authoredBody) | Should -BeTrue
+        $output | Should -Match 'gh release create v2\.0\.4-featurecaller-pr42\.1 '
+        $output.Contains($authoredBody) | Should -BeFalse
     }
 
     It 'rejects a release with <LabelState> and no configured default' -ForEach @(
@@ -471,7 +477,7 @@ Describe 'Release-GHRepository caller compatibility' {
         $fixtureDirectory = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
         $fixtureSource = Join-Path -Path $fixtureDirectory -ChildPath 'src'
         $null = New-Item -Path $fixtureSource -ItemType Directory -Force
-        Copy-Item -LiteralPath $mainPath, $helperPath, $bootstrapPath, $planPath -Destination $fixtureSource
+        Copy-Item -LiteralPath $mainPath, $helperPath, $bootstrapPath, $planPath, $statePath -Destination $fixtureSource
         $fixtureMetadata = ConvertFrom-Yaml -Yaml (Get-Content -LiteralPath $actionPath -Raw)
         $standardData = ConvertFrom-Yaml -Yaml $fixtureMetadata.runs.steps[0].env.PSMODULE_AUTO_RELEASE_SETTING_METADATA
         $fixtureStandards = ConvertFrom-Yaml -Yaml $fixtureStandardsYaml
@@ -668,7 +674,7 @@ VersionPrefix: ''
         $output | Should -Not -Match 'gh release create|git push'
     }
 
-    It 'lets release:major override a file minor default and preserves the complete record' {
+    It 'lets release:major override a file minor default without logging the release notes' {
         'DefaultBump: minor' | Set-Content -LiteralPath $env:PSMODULE_AUTO_RELEASE_INPUT_SettingsFilePath
         $githubEvent.pull_request.labels = @(
             @{ name = 'release:major' }, @{ name = 'release:prerelease' }, @{ name = 'dependencies' }
@@ -678,9 +684,9 @@ VersionPrefix: ''
         $output = (& $runRelease) -join "`n"
 
         $output | Should -Match 'Default bump applied:\s+\[False\]'
-        $output | Should -Match 'gh release create v3\.0\.0-featurecaller\.1 '
-        $output.Contains($authoredBody) | Should -BeTrue
-        $output | Should -Match '# The complete authored record is preserved \(#42\)'
+        $output | Should -Match 'gh release create v3\.0\.0-featurecaller-pr42\.1 '
+        $output.Contains($authoredBody) | Should -BeFalse
+        $output | Should -Match '--notes-file <release-notes>'
     }
 
     It 'ignores dependency, retired, and bare labels when using the caller default' {
@@ -761,7 +767,7 @@ DatePrereleaseFormat: "'fixed'"
         $output = (& $runRelease) -join "`n"
 
         $output | Should -Match "Date-based prerelease format:\s+\['fixed'\]"
-        $output | Should -Match 'gh release create v2\.0\.4-featurecaller\.fixed\.1 '
+        $output | Should -Match 'gh release create v2\.0\.4-featurecaller-pr42\.1\.fixed '
     }
 
     It 'keeps a true file WhatIf policy when its named input is empty' {
@@ -835,25 +841,27 @@ DatePrereleaseFormat: "'fixed'"
         Should -Invoke Write-GitHubNotice -Times 0 -Exactly
     }
 
-    It 'validates cleanup for a skipped branch with no ASCII prerelease identifier' {
+    It 'can identify a prerelease of a branch with no ASCII name by pull request number' {
         $githubEvent.pull_request.head.ref = ([char] 0x2603).ToString()
         $githubEvent.pull_request.labels = @(@{ name = 'release:skip' })
         $githubEvent.pull_request.state = 'closed'
         $githubEvent.action = 'closed'
+        $releaseRecords += @{ tag_name = 'v2.0.4-pr-42.1'; prerelease = $true; draft = $false }
         $githubEvent | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $env:GITHUB_EVENT_PATH
 
         $output = (& $runRelease) -join "`n"
 
         $output | Should -Match 'Skip release:\s+\[True\]'
-        $output | Should -Match 'no prerelease identifier'
-        Should -Invoke gh -Times 0 -Exactly
+        $output | Should -Match 'WhatIf: gh release delete v2\.0\.4-pr-42\.1 --yes'
+        Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[0] -ceq 'release' }
         Should -Invoke git -Times 0 -Exactly
     }
 
     It 'validates a closed skip without parsing a malformed latest version while retaining cleanup' {
-        $releaseRecordsJson = @'
-[{"tagName":"not-a-semver","isLatest":true,"isPrerelease":false},{"tagName":"v2.0.4-featurecaller.1","isLatest":false,"isPrerelease":true}]
-'@
+        $releaseRecords = @(
+            @{ tag_name = 'not-a-semver'; prerelease = $false; draft = $false }
+            @{ tag_name = 'v2.0.4-featurecaller-pr42.1'; prerelease = $true; draft = $false }
+        )
         $githubEvent.pull_request.labels = @(@{ name = 'release:skip' })
         $githubEvent.pull_request.merged = $true
         $githubEvent.pull_request.state = 'closed'
@@ -863,7 +871,7 @@ DatePrereleaseFormat: "'fixed'"
         $output = (& $runRelease) -join "`n"
 
         $output | Should -Match 'Skipping release creation\.'
-        $output | Should -Match 'WhatIf: gh release delete v2\.0\.4-featurecaller\.1'
+        $output | Should -Match 'WhatIf: gh release delete v2\.0\.4-featurecaller-pr42\.1 --yes'
         $output | Should -Not -Match 'gh release create|git tag|git push'
         Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[1] -ceq 'graphql' }
         Should -Invoke git -Times 0 -Exactly
@@ -911,21 +919,18 @@ Version: '[0.43.0, 1.0.0)'
         @{
             PrefixCase     = 'the own branch after version-like text'
             Prefix         = 'release-1.2.3-'
-            TagName        = 'release-1.2.3-2.0.4-feature.1'
+            TagName        = 'release-1.2.3-2.0.4-feature-pr42.1'
             DeleteExpected = $true
         }
         @{
             PrefixCase     = 'another branch after identifier-like text'
             Prefix         = 'release-1.2.3-feature.extra-'
-            TagName        = 'release-1.2.3-feature.extra-2.0.4-other.1'
+            TagName        = 'release-1.2.3-feature.extra-2.0.4-other-pr42.1'
             DeleteExpected = $false
         }
     ) {
         "VersionPrefix: '$Prefix'" | Set-Content -LiteralPath $env:PSMODULE_AUTO_RELEASE_INPUT_SettingsFilePath
-        $releaseRecordsJson = ConvertTo-Json -InputObject @(
-            @{ tagName = 'v2.0.3'; isLatest = $true; isPrerelease = $false }
-            @{ tagName = $TagName; isLatest = $false; isPrerelease = $true }
-        )
+        $releaseRecords += @{ tag_name = $TagName; prerelease = $true; draft = $false }
         $githubEvent.pull_request.head.ref = 'feature'
         $githubEvent.pull_request.labels = @(@{ name = 'release:skip' })
         $githubEvent.pull_request.state = 'closed'
@@ -934,7 +939,7 @@ Version: '[0.43.0, 1.0.0)'
 
         $output = (& $runRelease) -join "`n"
 
-        $deleteCommand = "WhatIf: gh release delete $TagName --cleanup-tag --yes"
+        $deleteCommand = "WhatIf: gh release delete $TagName --yes"
         $output.Contains($deleteCommand) | Should -Be $DeleteExpected
         $output | Should -Not -Match 'gh release create|git tag|git push'
         Should -Invoke git -Times 0 -Exactly
@@ -947,7 +952,7 @@ Version: '[0.43.0, 1.0.0)'
 
         $output = (& $runRelease) -join "`n"
 
-        $output | Should -Match 'gh release create v2\.1\.0-featurecaller\.1 '
+        $output | Should -Match 'gh release create v2\.1\.0-featurecaller-pr42\.1 '
         $output | Should -Match "--target $headSha --prerelease"
         $output | Should -Match 'WhatIf: gh pr comment 42 '
         Should -Invoke gh -Times 0 -Exactly -ParameterFilter { $args[0] -cin @('label', 'release', 'pr') -or $args -ccontains 'POST' }
@@ -970,7 +975,9 @@ Version: '[0.43.0, 1.0.0)'
             }
             $githubEvent | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $env:GITHUB_EVENT_PATH
             $env:PSMODULE_AUTO_RELEASE_INPUT_WhatIf = 'false'
-            $stableRemote = 'https://github.com/example/repository.git'
+            $tagObjectSha = 'dddddddddddddddddddddddddddddddddddddddd'
+            $writtenRefs = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+            $rejectExactTag = $false
             Mock git { $global:LASTEXITCODE = 0 }
             Mock gh {
                 $global:LASTEXITCODE = 0
@@ -988,56 +995,73 @@ Version: '[0.43.0, 1.0.0)'
                     'repos/example/repository', 'repos/example/repository/pulls/42', "repos/example/repository/commits/$squashCommitSha/pulls"
                 )
             }
-            Mock gh { $global:LASTEXITCODE = 0 } -ParameterFilter {
-                ($args[0] -ceq 'release' -and $args[1] -ceq 'create') -or
-                ($args[0] -ceq 'api' -and $args[1] -ceq 'repos/example/repository/git/refs' -and $args -ccontains 'POST')
+            Mock gh {
+                $global:LASTEXITCODE = 0
+                $payloadPath = $args[[array]::IndexOf($args, '--input') + 1]
+                $payload = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($payloadPath))
+                if ($args[1] -ceq 'repos/example/repository/git/tags') {
+                    @{ sha = $tagObjectSha; tag = $payload.tag; object = @{ sha = $payload.object; type = 'commit' } } | ConvertTo-Json -Compress
+                } elseif ($rejectExactTag -and $payload.ref -ceq 'refs/tags/v3.0.0') {
+                    $global:LASTEXITCODE = 1
+                } else {
+                    $writtenRefs.Add($payload.ref, $payload.sha)
+                    $type = if ($payload.sha -ceq $tagObjectSha) { 'tag' } else { 'commit' }
+                    @{ ref = $payload.ref; object = @{ sha = $payload.sha; type = $type } } | ConvertTo-Json -Compress
+                }
+            } -ParameterFilter {
+                $args[0] -ceq 'api' -and $args -ccontains 'POST' -and
+                $args[1] -cin @('repos/example/repository/git/tags', 'repos/example/repository/git/refs')
             }
+            Mock gh {
+                $global:LASTEXITCODE = 0
+                'https://github.com/example/repository/releases/tag/v3.0.0'
+            } -ParameterFilter { $args[0] -ceq 'release' -and $args[1] -ceq 'create' }
+            Mock gh {
+                $global:LASTEXITCODE = 0
+                @{
+                    tag_name   = 'v3.0.0'
+                    draft      = $false
+                    prerelease = $false
+                    name       = 'v3.0.0'
+                    body       = "# $($mergedPullRequest.title) (#42)`n`n$($mergedPullRequest.body)"
+                } | ConvertTo-Json -Compress
+            } -ParameterFilter { $args[0] -ceq 'api' -and $args[1] -ceq 'repos/example/repository/releases/tags/v3.0.0' }
         }
 
         It 'points the version tag and both enabled aliases at the squash commit' {
+            $env:PSMODULE_AUTO_RELEASE_INPUT_CreateMajorTag = 'true'
+            $env:PSMODULE_AUTO_RELEASE_INPUT_CreateMinorTag = 'true'
             $null = & $runRelease
 
-            Should -Invoke git -Times 1 -Exactly -ParameterFilter {
-                ($args -join ' ') -ceq "fetch --no-tags $stableRemote $squashCommitSha"
-            }
+            $writtenRefs['refs/tags/v3.0.0'] | Should -BeExactly $tagObjectSha
+            $writtenRefs['refs/tags/v3'] | Should -BeExactly $squashCommitSha
+            $writtenRefs['refs/tags/v3.0'] | Should -BeExactly $squashCommitSha
             Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
-                $args[0] -ceq 'api' -and $args -ccontains 'POST' -and
-                $args -ccontains 'ref=refs/tags/v3.0.0' -and $args -ccontains "sha=$squashCommitSha"
-            }
-            Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
+                $targetIndex = [array]::IndexOf($args, '--target')
                 $args[0] -eq 'release' -and $args[1] -eq 'create' -and $args[2] -eq 'v3.0.0' -and
-                $args -contains '--verify-tag' -and $args[-1] -ceq $squashCommitSha -and
+                $args -contains '--verify-tag' -and $targetIndex -ge 0 -and $args[$targetIndex + 1] -ceq $squashCommitSha -and
                 $args -notcontains '--prerelease'
-            }
-            Should -Invoke git -Times 1 -Exactly -ParameterFilter {
-                $expected = "push --no-follow-tags $stableRemote +${squashCommitSha}:refs/tags/v3 +${squashCommitSha}:refs/tags/v3.0"
-                ($args -join ' ') -ceq $expected
             }
         }
 
-        It 'does not update disabled aliases' {
-            $env:PSMODULE_AUTO_RELEASE_INPUT_CreateMajorTag = 'false'
-            $env:PSMODULE_AUTO_RELEASE_INPUT_CreateMinorTag = 'false'
-
+        It 'does not publish an alias by default' {
             $null = & $runRelease
 
-            Should -Invoke git -Times 0 -Exactly -ParameterFilter { $args[0] -cin @('push', 'fetch') }
-            Should -Invoke gh -Times 1 -Exactly -ParameterFilter {
-                $args[0] -ceq 'api' -and $args -ccontains 'POST' -and $args -ccontains 'ref=refs/tags/v3.0.0'
-            }
+            $writtenRefs.Count | Should -Be 1
+            $writtenRefs['refs/tags/v3.0.0'] | Should -BeExactly $tagObjectSha
         }
 
         It 'does not publish or move aliases if GitHub rejects the version tag' {
-            Mock gh { $global:LASTEXITCODE = 1 } -ParameterFilter {
-                $args[0] -ceq 'api' -and $args -ccontains 'POST' -and $args -ccontains 'ref=refs/tags/v3.0.0'
-            }
+            $env:PSMODULE_AUTO_RELEASE_INPUT_CreateMajorTag = 'true'
+            $env:PSMODULE_AUTO_RELEASE_INPUT_CreateMinorTag = 'true'
+            $rejectExactTag = $true
 
             { & $runRelease } | Should -Throw '*release tag*v3.0.0*'
 
             Should -Invoke gh -Times 0 -Exactly -ParameterFilter {
                 $args[0] -eq 'release' -and $args[1] -eq 'create'
             }
-            Should -Invoke git -Times 0 -Exactly -ParameterFilter { $args[0] -ceq 'push' }
+            $writtenRefs.Count | Should -Be 0
         }
 
         It 'rejects a <SourceCase> pushed SHA before writing labels or tags' -ForEach @(
@@ -1053,15 +1077,15 @@ Version: '[0.43.0, 1.0.0)'
             Should -Invoke git -Times 0 -Exactly
         }
 
-        It 'does not write a tag if it cannot fetch the target for the enabled aliases' {
-            Mock git { $global:LASTEXITCODE = 1 } -ParameterFilter { $args[0] -eq 'fetch' }
+        It 'rejects a moving alias that overlaps an exact version before any writes' {
+            $env:PSMODULE_AUTO_RELEASE_INPUT_CreateMinorTag = 'true'
+            $env:PSMODULE_AUTO_RELEASE_INPUT_VersionPrefix = 'v9.'
 
-            { & $runRelease } | Should -Throw '*Failed to fetch release target*'
+            { & $runRelease } | Should -Throw '*Moving alias*v9.3.0*overlaps an exact version*'
 
             Should -Invoke gh -Times 0 -Exactly -ParameterFilter {
                 $args[0] -cin @('label', 'release', 'pr') -or $args -ccontains 'POST'
             }
-            Should -Invoke git -Times 0 -Exactly -ParameterFilter { $args[0] -eq 'push' }
         }
     }
 

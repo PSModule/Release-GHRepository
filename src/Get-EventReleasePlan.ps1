@@ -47,67 +47,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-function Invoke-ReleaseGitHubRead {
-    <#
-        .SYNOPSIS
-        Read and parse a GitHub API response for version calculation.
-
-        .DESCRIPTION
-        Fail on a CLI error or missing response. Keep paginated arrays intact
-        so the caller can distinguish a successful empty page from a failure.
-
-        .EXAMPLE
-        Invoke-ReleaseGitHubRead -Endpoint 'repos/example/project/pulls/42' -Hostname 'github.com' -Resource 'pull request 42'
-
-        Return pull request 42 from the target repository.
-
-        .INPUTS
-        None
-
-        You can't pipe objects to Invoke-ReleaseGitHubRead.
-
-        .OUTPUTS
-        System.Management.Automation.PSCustomObject
-
-        A JSON object returned by the GitHub API.
-
-        .OUTPUTS
-        System.Array
-
-        An array of GitHub API pages.
-    #>
-    [OutputType([PSCustomObject], [array])]
-    [CmdletBinding()]
-    param(
-        # The API route.
-        [Parameter(Mandatory)]
-        [string] $Endpoint,
-
-        # The host of the repository that started the workflow.
-        [Parameter(Mandatory)]
-        [string] $Hostname,
-
-        # The resource name for error messages.
-        [Parameter(Mandatory)]
-        [string] $Resource,
-
-        # Arguments for the read request.
-        [Parameter()]
-        [string[]] $ArgumentList = @('--method', 'GET')
-    )
-
-    $PSNativeCommandUseErrorActionPreference = $false
-    $json = gh api $Endpoint --hostname $Hostname @ArgumentList
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to read $Resource. gh exited with code [$LASTEXITCODE]."
-    }
-    $response = ConvertFrom-Json -InputObject ($json -join "`n") -NoEnumerate
-    if ($null -eq $response) {
-        throw "GitHub returned no response when reading $Resource."
-    }
-    , $response
-}
-
 function Test-ReleasePullRequest {
     <#
         .SYNOPSIS
@@ -141,7 +80,11 @@ function Test-ReleasePullRequest {
 
         # The target repository, refs, and exact commit from the event.
         [Parameter(Mandatory)]
-        [PSCustomObject] $Context
+        [PSCustomObject] $Context,
+
+        # Require a closed pull request when checking cleanup.
+        [Parameter()]
+        [switch] $Closed
     )
 
     if ($PullRequest.base.repo.full_name -ine $Context.TargetRepository -or
@@ -154,7 +97,86 @@ function Test-ReleasePullRequest {
             $PullRequest.merge_commit_sha -ieq $Context.CommitSha)
     }
     $headMatches = $PullRequest.head.ref -ceq $Context.HeadRef -and $PullRequest.head.sha -ieq $Context.CommitSha
-    $PullRequest.state -ceq 'open' -and $PullRequest.head.repo.full_name -ieq $Context.SourceRepository -and $headMatches
+    $state = if ($Closed) { 'closed' } else { 'open' }
+    $PullRequest.state -ceq $state -and $PullRequest.head.repo.full_name -ieq $Context.SourceRepository -and $headMatches
+}
+
+function Get-ReleaseRangeEvidence {
+    <#
+        .SYNOPSIS
+        Validate the bump and reviewed notes for preceding unreleased changes.
+    #>
+    [OutputType([PSCustomObject])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [string[]] $PrecedingCommits,
+
+        [Parameter(Mandatory)]
+        [PSCustomObject] $Context,
+
+        [Parameter(Mandatory)]
+        [PSCustomObject] $PullRequest,
+
+        [Parameter(Mandatory)]
+        [PSCustomObject] $Decision,
+
+        [Parameter(Mandatory)]
+        [string] $Hostname,
+
+        [Parameter()]
+        [string] $BaselineSha
+    )
+
+    if ($PrecedingCommits.Count -eq 0) {
+        return
+    }
+    $lowerBound = if ($BaselineSha) { $BaselineSha } else { 'initial' }
+    $marker = "<!-- release-range: $lowerBound...$($PrecedingCommits[0]) -->"
+    if ($marker -cnotin ($PullRequest.body -split '\r?\n' | ForEach-Object { $_.Trim() })) {
+        throw "Release notes must include reviewed coverage of the unreleased changes. Add [$marker] on its own line in the PR coverage evidence."
+    }
+
+    $rank = @{ None = 0; Patch = 1; Minor = 2; Major = 3 }
+    $hasUnknownChange = $false
+    $rangeContext = [PSCustomObject]@{
+        Stable           = $true
+        BaseRef          = $Context.BaseRef
+        TargetRepository = $Context.TargetRepository
+        CommitSha        = ''
+    }
+    $pending = foreach ($sha in $PrecedingCommits) {
+        $rangeContext.CommitSha = $sha
+        $project = $Context.TargetRepository
+        $pulls = @(Get-ReleaseGitHubList -Hostname $Hostname -Endpoint "repos/$project/commits/$sha/pulls" `
+                -Resource "pull requests associated with [$sha]")
+        $matching = @($pulls | Where-Object { Test-ReleasePullRequest -PullRequest $_ -Context $rangeContext })
+        if ($matching.Count -gt 1) {
+            throw "More than one merged pull request matches unreleased source [$sha]."
+        }
+        $prior = $matching[0]
+        if ($prior -and ($prior.number -le 0 -or $prior.labels -isnot [array])) {
+            throw "GitHub returned an invalid pull request for unreleased source [$sha]."
+        }
+        $bump = 'None'
+        $labels = @($prior.labels.name)
+        if ($labels -ccontains 'release:skip' -or
+            $labels -ccontains 'release:patch' -or $labels -ccontains 'release:minor' -or $labels -ccontains 'release:major') {
+            $bump = (Resolve-ReleaseDecision -Labels $labels -DefaultBump 'none').Bump
+        }
+        if ($rank[$bump] -gt $rank[$Decision.Bump]) {
+            throw "The aggregate bump [$($Decision.Bump)] cannot cover [$bump] from unreleased pull request #$($prior.number)."
+        }
+        if ($bump -ceq 'None') {
+            $hasUnknownChange = $true
+        }
+        [PSCustomObject]@{ SourceSha = $sha; PullRequest = $prior.number; Bump = $bump }
+    }
+    if ($hasUnknownChange -and $Decision.DefaultBumpApplied) {
+        throw 'Prior unreleased changes have no known bump. Review their complete impact and apply an explicit aggregate release label.'
+    }
+    $pending
 }
 
 $repository = [Environment]::GetEnvironmentVariable('GITHUB_REPOSITORY')
@@ -205,6 +227,9 @@ switch -CaseSensitive ($eventName) {
             $context.SourceRepository -cnotmatch $repositoryPattern -or -not $context.HeadRef -or
             $context.CommitSha -cnotmatch $shaPattern -or $context.CommitSha -ceq ('0' * 40)) {
             throw 'The pull request event must identify the target repository and the exact source repository, branch, and commit.'
+        }
+        if ($publishing -and -not $Settings.WhatIf -and $context.SourceRepository -ine $repository) {
+            throw 'Publish cannot write for a fork pull request. Use Calculate for read-only validation.'
         }
     }
     'push' {
@@ -302,18 +327,17 @@ $targetRepository = $context.TargetRepository
 $labels = @()
 $pullRequest = $null
 if ($number -gt 0) {
-    if ($cleanupOnly) {
-        $pullRequest = $eventPullRequest
-    } else {
-        $pullRequestParameters = @{
-            Endpoint = "repos/$targetRepository/pulls/$number"
-            Resource = "pull request $targetRepository#$number"
-        }
-        $pullRequest = Invoke-ReleaseGitHubRead @readParameters @pullRequestParameters
-        if ($pullRequest -isnot [PSCustomObject] -or $pullRequest.number -ne $number -or
-            -not (Test-ReleasePullRequest -PullRequest $pullRequest -Context $context)) {
-            throw "Pull request $targetRepository#$number no longer matches the event repository, branch, and exact commit."
-        }
+    $pullRequestParameters = @{
+        Endpoint = "repos/$targetRepository/pulls/$number"
+        Resource = "pull request $targetRepository#$number"
+    }
+    $pullRequest = Invoke-ReleaseGitHubRead @readParameters @pullRequestParameters
+    if ($pullRequest -isnot [PSCustomObject] -or $pullRequest.number -ne $number -or
+        -not (Test-ReleasePullRequest -PullRequest $pullRequest -Context $context -Closed:$cleanupOnly)) {
+        throw "Pull request $targetRepository#$number no longer matches the event repository, state, branch, and exact commit."
+    }
+    $context.BaseRef = $pullRequest.base.ref
+    if (-not $cleanupOnly) {
         if ($pullRequest.labels -isnot [array]) {
             throw "GitHub did not return the current labels for pull request $targetRepository#$number."
         }
@@ -326,7 +350,55 @@ if ($number -gt 0) {
     }
 }
 
-$decision = if ($cleanupOnly -or ($context.Stable -and -not $pullRequest)) {
+$series = $null
+if ($pullRequest -and -not $context.Stable) {
+    $branchName = $context.HeadRef -creplace '[^a-zA-Z0-9]'
+    $series = if ($branchName) { "$branchName-pr$number" } else { "pr-$number" }
+}
+$historyParameters = $readParameters + @{ Repository = $targetRepository; VersionPrefix = [string] $Settings.VersionPrefix }
+$intentParameters = $readParameters + @{ Repository = $targetRepository }
+$history = $null
+$reserved = $null
+$intent = $null
+$alreadyCovered = $false
+if ($context.Stable -and $pullRequest) {
+    $history = Get-ReleaseHistory @historyParameters
+    $sameSource = @($history.Stable | Where-Object { $_.SourceSha -ieq $context.CommitSha })
+    foreach ($record in $sameSource) {
+        $previous = Get-ReleaseTagIntent @intentParameters -VersionRecord $record
+        if ($previous) {
+            if ($intent -or $previous.PullRequest -ne $number -or $previous.BaseRef -cne $context.BaseRef) {
+                throw "Stable source [$($context.CommitSha)] has more than one or a conflicting release intent."
+            }
+            $intent = $previous
+            $reserved = $record
+        } elseif ($record.Complete) {
+            $alreadyCovered = $true
+        } else {
+            throw "Stable release tag [$($record.Tag)] already reserves the pushed source without a recoverable intent."
+        }
+    }
+    if ($intent -and $alreadyCovered) {
+        throw "Stable source [$($context.CommitSha)] has conflicting published release records."
+    }
+    if ($intent -and -not $reserved.Complete -and $history.CompletedStable.Count -gt 0 -and
+        $reserved.Version -le $history.CompletedStable[0].Version) {
+        throw "Stable release [$($intent.Tag)] is incomplete but a later stable release exists. Review the release history before retrying."
+    }
+}
+
+$decision = if ($intent) {
+    [PSCustomObject]@{
+        Bump               = $intent.Bump
+        Prerelease         = $false
+        Skip               = $false
+        DefaultBumpApplied = $intent.DefaultBumpApplied
+        BumpSource         = $intent.BumpSource
+    }
+} elseif ($alreadyCovered) {
+    Write-Information 'The stable source already has a published release.' -InformationAction Continue
+    [PSCustomObject]@{ Bump = 'None'; Prerelease = $false; Skip = $true; DefaultBumpApplied = $false; BumpSource = 'already-released' }
+} elseif ($cleanupOnly -or ($context.Stable -and -not $pullRequest)) {
     if ($PlanFingerprint) {
         throw 'ReleasePlan cannot publish a stable release without an exact matching merged pull request.'
     }
@@ -354,58 +426,113 @@ $eligible = if ($publishing -and -not $context.Stable) {
 } else {
     -not $decision.Skip
 }
-if ($PlanFingerprint -and -not $eligible) {
+if ($PlanFingerprint -and -not $eligible -and -not $alreadyCovered) {
     if ($decision.Skip) {
         throw 'Do not supply ReleasePlan with release:skip.'
     }
     throw 'ReleasePlan cannot publish a prerelease without release:prerelease on the pull request.'
 }
 
-$hasCalculationTime = $PSBoundParameters.ContainsKey('CalculationTime')
-$usesDate = $eligible -and -not $context.Stable -and $Settings.DatePrereleaseFormat
-if ($hasCalculationTime -and -not $usesDate) {
-    throw 'CalculatedAt applies only to a date-dependent prerelease.'
-}
-if ($PlanFingerprint -and $usesDate -and -not $hasCalculationTime) {
-    throw 'ReleasePlan is missing its calculation time. Pass the unchanged output from Calculate.'
+$seriesRecords = @()
+$completedBaseline = $null
+$pending = @()
+if ($eligible) {
+    if (-not $history) {
+        $history = Get-ReleaseHistory @historyParameters
+    }
+    $completedBaseline = $history.CompletedStable[0]
+    if (-not $context.Stable) {
+        $seriesPattern = '\A{0}\.[1-9][0-9]*(?:\.|\z)' -f [regex]::Escape($series)
+        $seriesRecords = @(
+            $history.Versions | Where-Object {
+                $_.Prefix -ceq $Settings.VersionPrefix -and $_.Version.PrereleaseLabel -cmatch $seriesPattern
+            }
+        )
+        foreach ($record in $seriesRecords) {
+            if ($record.SourceSha -ieq $context.CommitSha) {
+                $previous = Get-ReleaseTagIntent @intentParameters -VersionRecord $record
+                if ($previous -and $previous.PullRequest -eq $number -and $previous.BaseRef -ceq $context.BaseRef -and
+                    $previous.Bump -ceq $decision.Bump) {
+                    $intent = $previous
+                    $reserved = $record
+                    break
+                }
+            }
+        }
+    }
+
+    $rangeSource = if ($context.Stable) {
+        $context.CommitSha
+    } elseif (-not $GitHubEvent.repository.fork -and $context.BaseRef -ceq $GitHubEvent.repository.default_branch) {
+        if ($pullRequest.base.sha -cnotmatch $shaPattern) {
+            throw 'GitHub did not return the exact pull request base SHA for stable coverage validation.'
+        }
+        $pullRequest.base.sha
+    }
+
+    if ($rangeSource -and -not $intent) {
+        foreach ($record in ($history.Stable | Where-Object { -not $_.Complete })) {
+            if (Get-ReleaseTagIntent @intentParameters -VersionRecord $record) {
+                throw "Stable release [$($record.Tag)] is incomplete. Resume its original source before releasing later changes."
+            }
+        }
+        $sourceRange = Get-ReleaseSourceRange @intentParameters -SourceSha $rangeSource -BaselineSha $completedBaseline.SourceSha
+        if ($sourceRange.Covered -and $rangeSource -ine $completedBaseline.SourceSha) {
+            if (-not $context.Stable) {
+                throw 'The pull request base is older than the current published source. Recheck the pull request.'
+            }
+            Write-Warning 'A later stable release already covers this pushed commit.'
+            $decision = [PSCustomObject]@{
+                Bump               = 'None'
+                Prerelease         = $false
+                Skip               = $true
+                DefaultBumpApplied = $false
+                BumpSource         = 'already-released'
+            }
+            $eligible = $false
+        } else {
+            $preceding = if ($context.Stable) {
+                $sourceRange.Commits | Select-Object -Skip 1
+            } else {
+                $sourceRange.Commits
+            }
+            $rangeParameters = @{
+                PrecedingCommits = @($preceding | Where-Object { $_ })
+                Context          = $context
+                PullRequest      = $pullRequest
+                Decision         = $decision
+                BaselineSha      = $completedBaseline.SourceSha
+            }
+            $pending = @(Get-ReleaseRangeEvidence @readParameters @rangeParameters)
+        }
+    }
 }
 
-$planParameters = @{ ReleaseDecision = $decision; Settings = $Settings }
-if ($eligible) {
-    if (-not $context.Stable) {
-        $pullRequestContext = Resolve-PullRequestReleaseContext -PullRequest $pullRequest
-        $planParameters.PrereleaseName = $pullRequestContext.PrereleaseName
+if ($eligible -and -not $intent) {
+    $hasCalculationTime = $PSBoundParameters.ContainsKey('CalculationTime')
+    $usesDate = -not $context.Stable -and $Settings.DatePrereleaseFormat
+    if ($hasCalculationTime -and -not $usesDate) {
+        throw 'CalculatedAt applies only to a date-dependent prerelease.'
+    }
+    if ($PlanFingerprint -and $usesDate -and -not $hasCalculationTime) {
+        throw 'ReleasePlan is missing its calculation time. Pass the unchanged output from Calculate.'
+    }
+    $versionParameters = @{
+        ReleaseDecision     = $decision
+        Settings            = $Settings
+        BaselineTag         = [string] $history.Stable[0].Version
+        PrereleaseName      = $series
+        ReservedPrereleases = $seriesRecords
     }
     if ($usesDate) {
-        $planParameters.CalculationTime = if ($hasCalculationTime) { $CalculationTime } else { Get-Date -AsUTC }
+        $versionParameters.CalculationTime = if ($hasCalculationTime) { $CalculationTime } else { Get-Date -AsUTC }
     }
-    $owner, $name = $targetRepository.Split('/')
-    $query = @(
-        'query($owner: String!, $name: String!) {'
-        'repository(owner: $owner, name: $name) { nameWithOwner latestRelease { tagName isDraft isPrerelease } }'
-        '}'
-    ) -join ' '
-    $historyParameters = @{
-        Endpoint     = 'graphql'
-        Resource     = "release history for $targetRepository"
-        ArgumentList = @('-f', "query=$query", '-f', "owner=$owner", '-f', "name=$name")
+    $versionPlan = Get-ReleaseVersionPlan @versionParameters
+    $tag = $versionPlan.TagVersion.ToString()
+    if ($history.Releases.ContainsKey($tag) -or $history.Tags.ContainsKey($tag)) {
+        throw "Release tag [$tag] is already reserved by another release or tag."
     }
-    $history = Invoke-ReleaseGitHubRead @readParameters @historyParameters
-    $repositoryHistory = $history.data.repository
-    if ($history.errors -or $repositoryHistory.nameWithOwner -ine $targetRepository -or
-        $null -eq $repositoryHistory.PSObject.Properties['latestRelease']) {
-        throw "GitHub returned invalid release history for $targetRepository."
-    }
-    $latest = $repositoryHistory.latestRelease
-    if ($null -ne $latest) {
-        if ($latest.isDraft -ne $false -or $latest.isPrerelease -ne $false -or [string]::IsNullOrWhiteSpace($latest.tagName)) {
-            throw "GitHub returned an invalid stable release in the release history for $targetRepository."
-        }
-        $planParameters.BaselineTag = $latest.tagName
-    }
-}
-$versionPlan = if ($eligible -or $decision.Skip) { Get-ReleaseVersionPlan @planParameters }
-$releasePlan = if ($eligible -and (-not $publishing -or $PlanFingerprint)) {
+
     $policy = [ordered]@{}
     foreach ($setting in ($Settings.PSObject.Properties | Sort-Object -Property Name)) {
         if ($setting.Name -cnotin @('Mode', 'WhatIf')) {
@@ -417,7 +544,6 @@ $releasePlan = if ($eligible -and (-not $publishing -or $PlanFingerprint)) {
         Hostname       = $server.Host
         Repository     = $targetRepository
         EventName      = $eventName
-        RunId          = $env:GITHUB_RUN_ID
         Source         = $context
         PullRequest    = $number
         Labels         = @($labels | Where-Object { $_ -cin $supportedLabels } | Sort-Object -CaseSensitive)
@@ -425,89 +551,110 @@ $releasePlan = if ($eligible -and (-not $publishing -or $PlanFingerprint)) {
         Body           = $pullRequest.body
         Policy         = $policy
         BumpSource     = $decision.BumpSource
-        Baseline       = $planParameters.BaselineTag
+        Baseline       = $versionParameters.BaselineTag
+        PublishedBase  = [ordered]@{
+            Tag       = $completedBaseline.Tag
+            ReleaseId = $completedBaseline.Release.id
+            SourceSha = $completedBaseline.SourceSha
+        }
+        Pending        = $pending
         ReleaseVersion = $versionPlan.ReleaseVersion
         CalculatedAt   = $versionPlan.CalculatedAt
     }
-    # Keep the full PR text out of job outputs, but reject publication if it changes.
-    $json = ConvertTo-Json -InputObject $snapshot -Depth 6 -Compress
-    $fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($json)))
-    if ($PlanFingerprint -and $fingerprint -cne $PlanFingerprint) {
-        throw 'ReleasePlan does not match the current source, settings, or release inputs. Run Calculate again.'
+    $json = ConvertTo-Json -InputObject $snapshot -Depth 10 -Compress
+    $title = if ($Settings.UsePRTitleAsReleaseName) { [string] $pullRequest.title } else { $tag }
+    $notes = if ($Settings.UsePRTitleAsNotesHeading) { "# $($pullRequest.title) (#$number)`n`n" } else { '' }
+    if ($Settings.UsePRBodyAsReleaseNotes) {
+        $notes += $pullRequest.body
     }
-    "$fingerprint|$($versionPlan.CalculatedAt)"
+    $intent = [PSCustomObject]@{
+        Repository         = $targetRepository
+        SourceSha          = $context.CommitSha
+        BaseRef            = $context.BaseRef
+        PullRequest        = $number
+        Prerelease         = -not $context.Stable
+        Version            = $versionPlan.ReleaseVersion
+        Tag                = $tag
+        VersionPrefix      = [string] $Settings.VersionPrefix
+        Fingerprint        = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($json)))
+        CalculationTicks   = if ($usesDate) { $versionParameters.CalculationTime.ToUniversalTime().Ticks } else { 0 }
+        Bump               = $decision.Bump
+        BumpSource         = $decision.BumpSource
+        DefaultBumpApplied = $decision.DefaultBumpApplied
+        VersionBase        = $versionParameters.BaselineTag
+        PublishedBaseTag   = $completedBaseline.Tag
+        PublishedBaseId    = $completedBaseline.Release.id
+        PublishedBaseSha   = $completedBaseline.SourceSha
+        PrecedingChanges   = $pending
+        Title              = $title
+        Notes              = $notes
+        CreateMajorTag     = $Settings.CreateMajorTag
+        CreateMinorTag     = $Settings.CreateMinorTag
+        KeepOnePrerelease  = -not $Settings.IncrementalPrerelease
+    }
 }
 
-$tagExists = $false
-$replacePrerelease = $false
-if ($publishing -and $eligible) {
-    $tag = $versionPlan.TagVersion.ToString()
-    $tagRef = "refs/tags/$tag"
-    $null = git check-ref-format $tagRef
+$calculatedAt = $null
+$releasePlan = if ($eligible) {
+    $tag = $intent.Tag
+    $PSNativeCommandUseErrorActionPreference = $false
+    $null = git check-ref-format "refs/tags/$tag"
     if ($LASTEXITCODE -ne 0 -or $tag.StartsWith('-', [StringComparison]::Ordinal)) {
         throw "VersionPrefix produces an invalid release tag [$tag]."
     }
-
-    $encodedTag = [uri]::EscapeDataString($tag)
-    $tagParameters = @{
-        Endpoint = "repos/$targetRepository/git/matching-refs/tags/$encodedTag"
-        Resource = "release tag [$tag] in $targetRepository"
-    }
-    $tagRefs = Invoke-ReleaseGitHubRead @readParameters @tagParameters
-    if ($tagRefs -isnot [array]) {
-        throw "GitHub returned an invalid response for release tag [$tag]."
-    }
-    foreach ($ref in $tagRefs) {
-        if ($ref.ref -isnot [string] -or -not $ref.ref.StartsWith($tagRef, [StringComparison]::Ordinal)) {
-            throw "GitHub returned an invalid reference for release tag [$tag]."
-        }
-    }
-    $exactRefs = @($tagRefs | Where-Object { $_.ref -ceq $tagRef })
-    if ($exactRefs.Count -gt 0) {
-        $tagObject = $exactRefs[0].object
-        if ($exactRefs.Count -ne 1 -or $tagObject.type -cne 'commit' -or $tagObject.sha -cnotmatch $shaPattern) {
-            throw "Release tag [$tag] has no verifiable commit target."
-        }
-        $tagExists = $tagObject.sha -ieq $context.CommitSha
-        if (-not $tagExists -and ($PlanFingerprint -or $context.Stable -or $Settings.IncrementalPrerelease)) {
-            throw "Release tag [$tag] does not point to the validated target [$($context.CommitSha)]."
-        }
-
-        $repositoryArgument = "$($server.Host)/$targetRepository"
-        $recordsJson = gh release list --repo $repositoryArgument --json 'isDraft,isPrerelease,tagName'
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to read the release for tag [$tag] in $targetRepository."
-        }
-        $records = ConvertFrom-Json -InputObject ($recordsJson -join "`n") -NoEnumerate
-        if ($records -isnot [array]) {
-            throw "GitHub returned an invalid release list for $targetRepository."
-        }
-        $previousReleases = @($records | Where-Object { $_.tagName -ceq $tag })
-        if ($previousReleases.Count -gt 0) {
-            if ($previousReleases.Count -ne 1 -or $context.Stable -or $Settings.IncrementalPrerelease -or
-                $previousReleases[0].isPrerelease -ne $true -or $previousReleases[0].isDraft -ne $false) {
-                throw "Release tag [$tag] already has a GitHub release."
+    if ($context.Stable) {
+        $stableVersion = [semver] $intent.Version
+        $aliasNames = @(
+            if ($intent.CreateMajorTag) { "$($intent.VersionPrefix)$($stableVersion.Major)" }
+            if ($intent.CreateMinorTag) { "$($intent.VersionPrefix)$($stableVersion.Major).$($stableVersion.Minor)" }
+        )
+        foreach ($alias in $aliasNames) {
+            if ($history.Releases.ContainsKey($alias) -or (ConvertFrom-ReleaseTag -Tag $alias -VersionPrefix $intent.VersionPrefix)) {
+                throw "Moving alias [$alias] overlaps an exact version tag namespace."
             }
-            $replacePrerelease = $true
-        } elseif (-not $tagExists) {
-            throw "Release tag [$tag] does not point to the validated target [$($context.CommitSha)]."
         }
     }
+    if ($intent.CalculationTicks) {
+        $calculatedAt = [datetime]::new($intent.CalculationTicks, [DateTimeKind]::Utc).ToString('o', [cultureinfo]::InvariantCulture)
+    }
+    # Bind the handoff to this workflow without making the workflow run part of the durable identity.
+    $handoff = "$eventName`n$env:GITHUB_RUN_ID`n$($intent.Fingerprint)"
+    $fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($handoff)))
+    if ($PlanFingerprint -and ($fingerprint -cne $PlanFingerprint -or
+            ($PSBoundParameters.ContainsKey('CalculationTime') -ne [bool] $calculatedAt) -or
+            ($calculatedAt -and $CalculationTime.Ticks -ne $intent.CalculationTicks))) {
+        throw 'ReleasePlan does not match the current source, settings, or release inputs. Run Calculate again.'
+    }
+    if ($reserved.Release.draft) {
+        throw "Release tag [$tag] has a draft GitHub release. Resolve the draft before retrying."
+    }
+    if ($reserved.Complete) {
+        Assert-ReleaseReceipt -Release $reserved.Release -Intent $intent
+    }
+    "$fingerprint|$calculatedAt"
+}
+
+$cleanup = @()
+if (($cleanupOnly -and $Settings.AutoCleanup) -or ($publishing -and $eligible -and $intent.Prerelease -and $intent.KeepOnePrerelease)) {
+    $records = Get-ReleaseGitHubList @readParameters -Endpoint "repos/$targetRepository/releases" -Resource "prereleases for $targetRepository"
+    $prereleaseRecords = @($records | Where-Object { $_.prerelease -eq $true -and $_.draft -eq $false } |
+            ForEach-Object { [PSCustomObject]@{ tagName = $_.tag_name; isPrerelease = $true } })
+    $cleanup = @(Get-PrereleaseCleanupCandidate -Releases $prereleaseRecords -PrereleaseName $series -VersionPrefix $Settings.VersionPrefix |
+            Where-Object { $_.tagName -cne $intent.Tag })
 }
 
 [PSCustomObject]@{
-    Decision          = $versionPlan.Decision
-    ReleaseVersion    = $versionPlan.ReleaseVersion
-    ReleasePlan       = $releasePlan
-    TagVersion        = $versionPlan.TagVersion
-    CalculatedAt      = $versionPlan.CalculatedAt
-    ReleaseDecision   = $decision
-    PullRequest       = $pullRequest
-    Hostname          = $server.Host
-    TargetRepository  = $targetRepository
-    CommitSha         = $context.CommitSha
-    Stable            = $context.Stable
-    CleanupOnly       = $cleanupOnly
-    TagExists         = $tagExists
-    ReplacePrerelease = $replacePrerelease
+    Decision         = if ($eligible) { 'release' } elseif ($decision.Skip) { 'skip' }
+    ReleaseVersion   = $intent.Version
+    ReleasePlan      = $releasePlan
+    CalculatedAt     = $calculatedAt
+    ReleaseDecision  = $decision
+    PullRequest      = $pullRequest
+    Hostname         = $server.Host
+    TargetRepository = $targetRepository
+    Stable           = $context.Stable
+    Intent           = $intent
+    Reserved         = $reserved
+    History          = $history
+    Cleanup          = $cleanup
 }

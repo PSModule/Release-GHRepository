@@ -791,15 +791,19 @@ function Get-ReleaseVersionPlan {
         [Parameter(Mandatory)]
         [PSCustomObject] $Settings,
 
-        # The latest stable release tag. Omit it only when no stable release exists.
+        # The greatest stable version that publication has reserved.
         [Parameter()]
         [AllowEmptyString()]
         [string] $BaselineTag = '',
 
-        # The normalized branch identifier. Omit it to calculate a stable version.
+        # The pull request series identifier. Omit it to calculate a stable version.
         [Parameter()]
         [AllowEmptyString()]
         [string] $PrereleaseName = '',
+
+        # The exact prerelease tags reserved by this series, including removed releases.
+        [Parameter()]
+        [PSCustomObject[]] $ReservedPrereleases = @(),
 
         # The instant to use for date-dependent prereleases.
         [Parameter()]
@@ -844,15 +848,25 @@ function Get-ReleaseVersionPlan {
 
     $calculatedAt = $null
     if ($PrereleaseName) {
-        $version.Prerelease = $PrereleaseName
+        $counter = 0L
+        $seriesPattern = '\A{0}\.([1-9][0-9]*)(?:\.|\z)' -f [regex]::Escape($PrereleaseName)
+        foreach ($record in $ReservedPrereleases) {
+            $reserved = $record.Version
+            if ($reserved.Major -eq $version.Major -and $reserved.Minor -eq $version.Minor -and
+                $reserved.Patch -eq $version.Patch -and $reserved.PrereleaseLabel -cmatch $seriesPattern) {
+                $counter = [Math]::Max($counter, [long] $Matches[1])
+            }
+        }
+        if ($counter -eq [long]::MaxValue) {
+            throw "Prerelease series [$PrereleaseName] has no available counter."
+        }
+        $number = ($counter + 1).ToString([cultureinfo]::InvariantCulture)
+        $version.Prerelease = "$PrereleaseName.$number"
         if ($Settings.DatePrereleaseFormat) {
             $CalculationTime = $CalculationTime.ToUniversalTime()
             $date = $CalculationTime.ToString($Settings.DatePrereleaseFormat, [cultureinfo]::InvariantCulture)
             $version.Prerelease += ".$date"
             $calculatedAt = $CalculationTime.ToString('o', [cultureinfo]::InvariantCulture)
-        }
-        if ($Settings.IncrementalPrerelease) {
-            $version.BumpPrereleaseNumber()
         }
     }
 

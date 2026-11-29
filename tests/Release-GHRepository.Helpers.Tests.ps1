@@ -98,8 +98,8 @@ Describe 'Resolve-ReleaseConfiguration' {
             PullRequest              = ''
             AutoCleanup              = $true
             DefaultBump              = 'none'
-            CreateMajorTag           = $true
-            CreateMinorTag           = $true
+            CreateMajorTag           = $false
+            CreateMinorTag           = $false
             DatePrereleaseFormat     = ''
             IncrementalPrerelease    = $true
             UsePRTitleAsReleaseName  = $false
