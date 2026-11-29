@@ -45,6 +45,8 @@ Describe 'Checking the release decision snapshot' {
         $pullRequest = @{
             number = 42
             state  = 'open'
+            title  = 'Update the documentation'
+            body   = 'Explain how to calculate a release.'
             head   = @{ sha = $headSha; ref = 'docs'; repo = @{ full_name = $fork } }
             base   = @{ sha = $baseSha; ref = 'main'; repo = @{ full_name = $repository } }
             labels = @(@{ name = 'documentation' }, @{ name = 'release:skip' })
@@ -83,6 +85,27 @@ Describe 'Checking the release decision snapshot' {
         $current.labels = @(@{ name = 'release:patch' })
 
         { & $scriptPath @parameters } | Should -Throw '*labels changed*'
+    }
+
+    It 'rejects a change to the <Field> after calculation without a new candidate SHA' -ForEach @(
+        @{ Field = 'title'; Value = 'Update the Documentation' }
+        @{ Field = 'body'; Value = "Explain how to calculate a release.`n`nInclude the new upgrade steps." }
+    ) {
+        $null = & $scriptPath @parameters
+        $current[$Field] = $Value
+
+        { & $scriptPath @parameters } | Should -Throw '*title or description changed*'
+    }
+
+    It 'accepts an empty description when the event records no description' {
+        $eventPayload = Get-Content -LiteralPath $eventPath -Raw | ConvertFrom-Json -AsHashtable
+        $eventPayload.pull_request.body = $null
+        $eventPayload | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $eventPath
+        $current.body = ''
+
+        $checked = & $scriptPath @parameters
+
+        $checked.MergeSha | Should -BeExactly $mergeSha
     }
 
     It 'rejects labels read by Calculate that do not match the event snapshot' {

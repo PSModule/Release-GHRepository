@@ -178,6 +178,7 @@ Use the same group in each workflow that can publish to the stable channel. Do n
 [This repository's pipeline](.github/workflows/Release.yml) uses the staged path.
 Its read-only `Release decision` job checks the candidate merge on PRs, including forks and changes that affect only documentation, and the exact pushed commit on `main`.
 It reads literal inputs from the `PublishStable` job. If it cannot resolve the publisher or its settings, it fails.
+The check fails if the pull request title or description changes during the run.
 CI still runs when the decision fails or returns `skip`. The publisher waits for both jobs.
 
 The decision result is advisory until branch policy requires a result for the current inputs.

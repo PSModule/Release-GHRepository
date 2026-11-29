@@ -7,7 +7,7 @@
     .EXAMPLE
     .\Test-ReleaseDecisionContext.ps1
 
-    Check the candidate merge checkout and event labels against GitHub.
+    Check the candidate merge checkout, labels, and release notes against GitHub.
 
     .OUTPUTS
     System.Management.Automation.PSCustomObject
@@ -42,13 +42,15 @@ $shaPattern = '\A[0-9a-f]{40}\z'
 function Get-DecisionSnapshot {
     <#
         .SYNOPSIS
-        Require the pull request identity, revisions, and labels used for a decision.
+        Require the pull request identity, revisions, labels, and notes used for a decision.
     #>
     param([object] $PullRequest)
 
     $snapshot = [PSCustomObject]@{
         Number   = $PullRequest.number
         State    = $PullRequest.state
+        Title    = $PullRequest.title
+        Body     = $PullRequest.body
         BaseRepo = $PullRequest.base.repo.full_name
         BaseRef  = $PullRequest.base.ref
         BaseSha  = $PullRequest.base.sha
@@ -60,6 +62,8 @@ function Get-DecisionSnapshot {
 
     if ($snapshot.Number -isnot [long] -or $snapshot.Number -le 0 -or
         $snapshot.State -cnotin @('open', 'closed') -or
+        $snapshot.Title -isnot [string] -or [string]::IsNullOrWhiteSpace($snapshot.Title) -or
+        ($null -ne $snapshot.Body -and $snapshot.Body -isnot [string]) -or
         -not $snapshot.BaseRepo -or -not $snapshot.BaseRef -or $snapshot.BaseSha -cnotmatch $shaPattern -or
         -not $snapshot.HeadRepo -or -not $snapshot.HeadRef -or $snapshot.HeadSha -cnotmatch $shaPattern -or
         $PullRequest.labels -isnot [array]) {
@@ -131,6 +135,9 @@ if ($current.HeadRepo -ine $original.HeadRepo -or $current.HeadRef -cne $origina
 }
 if ($current.Labels -cne $original.Labels) {
     throw 'The pull request labels changed. Use the result for the current labels.'
+}
+if ($current.Title -cne $original.Title -or [string] $current.Body -cne [string] $original.Body) {
+    throw 'The pull request title or description changed. Run the check for the current notes.'
 }
 
 [PSCustomObject]@{
