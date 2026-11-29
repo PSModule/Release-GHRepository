@@ -10,8 +10,8 @@ function Get-ReleaseSettingSchema {
         Read the private setting schema from the action's own metadata.
 
         .DESCRIPTION
-        Require one complete schema for the named settings. Keep the file
-        selector separate from the setting types, standards, and destinations.
+        Require an exact name and input binding for each shared setting.
+        Keep defaults in the schema so omitted inputs cannot mask file values.
 
         .EXAMPLE
         Get-ReleaseSettingSchema -Path $actionPath
@@ -38,7 +38,8 @@ function Get-ReleaseSettingSchema {
     )
 
     $actionDefinition = ConvertFrom-Yaml -Yaml ([IO.File]::ReadAllText($Path))
-    $metadataYaml = $actionDefinition.runs.steps[0].env.PSMODULE_AUTO_RELEASE_SETTING_METADATA
+    $settingsEnvironment = $actionDefinition.runs.steps[0].env
+    $metadataYaml = $settingsEnvironment.PSMODULE_AUTO_RELEASE_SETTING_METADATA
     if ($metadataYaml -isnot [string] -or [string]::IsNullOrWhiteSpace($metadataYaml)) {
         throw 'The action release standards must be a nonempty YAML mapping.'
     }
@@ -47,15 +48,24 @@ function Get-ReleaseSettingSchema {
         throw 'The action release standards must be a mapping of setting definitions.'
     }
     $validTypes = @('Boolean', 'Text', 'Bump', 'DateTimeFormat', 'VersionConstraint', 'DirectoryPath', 'ReleaseMode', 'PullRequestSelector')
-    $runtimeInputs = @('SettingsFilePath', 'ReleasePlan')
-    $settingNames = @($actionDefinition.inputs.Keys | Where-Object { $_ -notin $runtimeInputs })
+    $invocationInputs = @('SettingsFilePath', 'ReleasePlan')
+    $settingNames = @($actionDefinition.inputs.Keys | Where-Object { $_ -cnotin $invocationInputs })
     foreach ($name in $settingNames) {
-        if ($metadata.Keys -notcontains $name) {
+        if ($metadata.Keys -cnotcontains $name) {
             throw "Release standard defaults are missing required setting [$name]."
+        }
+        if ($actionDefinition.inputs[$name].Keys -contains 'default') {
+            throw "Action input [$name] must not declare a default. Define it in the release setting metadata."
+        }
+        $environmentName = "PSMODULE_AUTO_RELEASE_INPUT_$name"
+        $inputExpression = '${{ inputs.' + $name + ' }}'
+        $binding = $settingsEnvironment[$environmentName]
+        if ($settingsEnvironment.Keys -cnotcontains $environmentName -or $binding -isnot [string] -or $binding -cne $inputExpression) {
+            throw "Release setting [$name] must bind the same-name action input to [$environmentName]."
         }
     }
     foreach ($name in $metadata.Keys) {
-        if ($settingNames -notcontains $name) {
+        if ($settingNames -cnotcontains $name) {
             throw "Unsupported release setting [$name] in the action metadata."
         }
         $definition = $metadata[$name]

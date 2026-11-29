@@ -29,7 +29,8 @@ inputs:
   SettingsFilePath:
     description: >-
       Select the repository settings file before startup. Relative paths use an explicit WorkingDirectory,
-      otherwise github.workspace. Nonempty named inputs override file values; omitted or empty inputs retain them.
+      otherwise github.workspace. Nonempty inputs override file settings of the same name.
+      Omitted or empty inputs keep file values.
     required: false
     default: .github\auto-release.yml
   DefaultBump:

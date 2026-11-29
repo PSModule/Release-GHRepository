@@ -236,9 +236,12 @@ If a fork contribution needs publication, follow [Prerelease a fork contribution
 
 ## Inputs
 
-`SettingsFilePath` selects the settings file. For inputs that are also settings, a file value overrides the default.
-A nonempty input overrides the file value, even if the input equals the default. For Boolean settings, `false` overrides the file value.
+Use the same name for a setting in the repository settings file and in the workflow `with:` block.
+The action applies defaults first, then file values, then nonempty inputs.
+An explicit `false` or a value equal to the default still overrides the file.
 If you omit an input or supply `null` or an empty string, the action keeps the file value.
+
+`SettingsFilePath` selects the file. `ReleasePlan` passes the Calculate output to Publish. Both are inputs only.
 
 | Name | Description | Effective default | Required |
 | --- | --- | --- | --- |
@@ -279,8 +282,7 @@ File selection and execution follow this order:
 3. The action reads the file once. If the file specifies a relative `WorkingDirectory`, the action resolves it from `github.workspace`, not from the file's directory.
 4. The action applies the defaults from `action.yml`, then the file values, then nonempty inputs. It runs in the resulting `WorkingDirectory` without selecting another settings file.
 
-Use the input names in the table as YAML keys, except `SettingsFilePath` and `ReleasePlan`.
-The file must contain a YAML mapping.
+The file must contain a YAML mapping of settings from the table.
 The action checks the defaults, the file values, and all nonempty inputs before GitHub-Script starts.
 It rejects unknown keys, null file values, and invalid values, even if a later input would override them.
 Each specified working directory must exist.
@@ -296,6 +298,7 @@ To remove the prefix or date suffix, set `VersionPrefix: ''` or `DatePrereleaseF
 To use the latest version of the GitHub module, set `Version: ''` in the file.
 
 ```yaml
+AutoCleanup: true
 DatePrereleaseFormat: 'yyyyMMddHHmm'
 DefaultBump: patch
 IncrementalPrerelease: false
@@ -307,7 +310,8 @@ Prerelease: false
 WorkingDirectory: '.'
 ```
 
-To use a minor bump and turn off cleanup for one run:
+To override `DefaultBump` and `AutoCleanup` from that file for one invocation, use the same names under `with:`.
+The other file settings stay in effect.
 
 ```yaml
 with:

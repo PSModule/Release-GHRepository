@@ -330,10 +330,13 @@ WorkingDirectory: '.'
         Test-Path -LiteralPath $env:GITHUB_OUTPUT | Should -BeFalse
     }
 
-    It 'rejects SettingsFilePath as a settings-file key' {
-        'SettingsFilePath: another.yml' | Set-Content -LiteralPath $selectedFile
+    It 'rejects <Name> as a settings-file key because it only applies to the invocation' -ForEach @(
+        @{ Name = 'SettingsFilePath'; Value = 'another.yml' }
+        @{ Name = 'ReleasePlan'; Value = 'a-plan-from-an-earlier-run' }
+    ) {
+        "${Name}: $Value" | Set-Content -LiteralPath $selectedFile
 
-        { & $bootstrapPath } | Should -Throw '*Unsupported release setting*SettingsFilePath*'
+        { & $bootstrapPath } | Should -Throw "*Unsupported release setting*$Name*"
         Test-Path -LiteralPath $env:GITHUB_OUTPUT | Should -BeFalse
     }
 }
@@ -465,6 +468,10 @@ Describe 'Release-GHRepository caller compatibility' {
         @{ StandardsState = 'null value'; Message = '*WhatIf*true or false*' }
         @{ StandardsState = 'invalid bump'; Message = '*Invalid DefaultBump*' }
         @{ StandardsState = 'incomplete'; Message = '*standard defaults*missing*WhatIf*' }
+        @{ StandardsState = 'different setting capitalization'; Message = '*standard defaults*missing*DefaultBump*' }
+        @{ StandardsState = 'missing input binding'; Message = '*AutoCleanup*same-name action input*' }
+        @{ StandardsState = 'binding to a different input'; Message = '*DefaultBump*same-name action input*' }
+        @{ StandardsState = 'native input default'; Message = '*DefaultBump*must not declare a default*' }
         @{ StandardsState = 'invalid startup boolean'; Message = '*Debug*true or false*' }
         @{ StandardsState = 'invalid startup version'; Message = '*Version*version*' }
         @{ StandardsState = 'invalid directory standard'; Message = '*WorkingDirectory*directory*' }
@@ -489,6 +496,14 @@ Describe 'Release-GHRepository caller compatibility' {
             'null value' { $standardData.WhatIf.Default = $null }
             'invalid bump' { $standardData.DefaultBump.Default = 'date' }
             'incomplete' { $standardData.Remove('WhatIf') }
+            'different setting capitalization' {
+                $definition = $standardData.DefaultBump
+                $standardData.Remove('DefaultBump')
+                $standardData['defaultBump'] = $definition
+            }
+            'missing input binding' { $fixtureMetadata.runs.steps[0].env.Remove('PSMODULE_AUTO_RELEASE_INPUT_AutoCleanup') }
+            'binding to a different input' { $fixtureMetadata.runs.steps[0].env.PSMODULE_AUTO_RELEASE_INPUT_DefaultBump = '${{ inputs.Mode }}' }
+            'native input default' { $fixtureMetadata.inputs.DefaultBump.default = 'patch' }
             'invalid startup boolean' { $standardData.Debug.Default = 'yes' }
             'invalid startup version' { $standardData.Version.Default = 'not-a-version' }
             'invalid directory standard' { $standardData.WorkingDirectory.Default = 'missing' }
