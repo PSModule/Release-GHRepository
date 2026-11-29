@@ -2,6 +2,7 @@ name: Fixture Test
 
 on:
   workflow_dispatch:
+    # checkov:skip=CKV_GHA_7:Validated inputs select a fixture case. This workflow does not build or publish a producer artifact.
     inputs:
       scenario:
         description: Scenario for a new fixture pull request (ignored for verification)
