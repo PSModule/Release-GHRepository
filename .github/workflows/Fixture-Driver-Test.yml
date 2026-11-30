@@ -19,4 +19,4 @@ jobs:
 
       - name: Test the fixture driver without credentials
         shell: pwsh
-        run: Invoke-Pester -CI -Path ./tests
+        run: Invoke-Pester -CI -Path ./tests/ReleaseFixture.Tests.ps1, ./tests/ReleaseFixturePair.Tests.ps1

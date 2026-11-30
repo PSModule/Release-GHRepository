@@ -35,9 +35,20 @@ The driver sends only the scenario and exact candidate SHA as case data; it does
 [`Release-GHRepository-Test-Legacy`](https://github.com/PSModule/Release-GHRepository-Test-Legacy) with the published `v2.0.3` action
 (`750abed0ecab02394554b610dc3aa191e75e3248`), then the same case in the candidate fixture repository. Both lanes use the same case ID.
 
-Before the first run, a maintainer must create the legacy repository and set the `LEGACY_FIXTURE_REPOSITORY_ID` repository variable
-to its numeric ID. Without the variable, the workflow fails before it requests a token. Both repositories must start at the same
-`main` commit, with no releases and no tags. That tree must include `.github/workflows/Legacy-Release-Test.yml`.
+The two repository names and the candidate repository ID are fixed in the driver. This setup supports one comparison with empty
+inventory. A new allowlisted replica needs code and configuration changes, not only new repositories.
+
+Minimum setup:
+
+- Both repositories have the same `main` commit and the exact same tree. The tree includes `.github/workflows/Legacy-Release-Test.yml`
+  and the schema-2 `tests/FixtureContract.json`.
+- Both repositories have no releases and no tags, and no open fixture pull request.
+- The Shelly app can access the legacy repository with only the contents and pull requests permissions that the steps request.
+- The `release:patch` label exists in both repositories.
+- A maintainer sets the `LEGACY_FIXTURE_REPOSITORY_ID` repository variable to the numeric ID of the legacy repository. Without it,
+  the workflow fails before it requests a token.
+- Fixture pull requests use the normal independent review and squash merge.
+- Do not run ordinary fixture cases or merge unrelated pull requests in either fixture repository until the pair finishes.
 
 | Step | Inputs | Result |
 | --- | --- | --- |
@@ -69,7 +80,7 @@ repositories at the same commit, because a pair needs repositories with no relea
 from the repository root, use PowerShell 7.4 or later, Pester 5.7.1 or later, and [yq v4](https://github.com/mikefarah/yq) on `PATH`:
 
 ```powershell
-Invoke-Pester -Path ./tests
+Invoke-Pester -Path ./tests/ReleaseFixture.Tests.ps1, ./tests/ReleaseFixturePair.Tests.ps1
 ```
 
 These tests substitute the driver's REST boundary. They do not use credentials or exercise the live fixture workflows.
