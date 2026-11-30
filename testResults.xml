@@ -1,0 +1,127 @@
+﻿<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<test-results xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="nunit_schema_2.5.xsd" name="Pester" total="54" errors="0" failures="0" not-run="0" inconclusive="0" ignored="0" skipped="0" invalid="0" date="2026-11-30" time="09:07:28">
+  <environment os-version="10.0.26300" nunit-version="2.5.8.0" machine-name="MARIUS-DT" user="marst" cwd="C:\Users\marst\.copilot\repos\copilot-worktrees\Release-GHRepository\sturdy-enigma" user-domain="MARIUS-DT" clr-version="11.0.0" platform="Microsoft Windows 11 Pro|C:\WINDOWS|\Device\Harddisk0\Partition3" />
+  <culture-info current-culture="en-US" current-uiculture="en-US" />
+  <test-suite type="TestFixture" name="Pester" executed="True" result="Success" success="True" time="1.9717" asserts="0" description="Pester">
+    <results>
+      <test-suite type="TestFixture" name="C:\Users\marst\.copilot\repos\copilot-worktrees\Release-GHRepository\sturdy-enigma\tests\ReleaseFixture.Tests.ps1" executed="True" result="Success" success="True" time="1.1373" asserts="0" description="C:\Users\marst\.copilot\repos\copilot-worktrees\Release-GHRepository\sturdy-enigma\tests\ReleaseFixture.Tests.ps1">
+        <results>
+          <test-suite type="TestFixture" name="Resolve-ReleaseFixtureCandidate" executed="True" result="Success" success="True" time="0.362" asserts="0" description="Resolve-ReleaseFixtureCandidate">
+            <results>
+              <test-case description="uses the exact producer pull request head" name="Resolve-ReleaseFixtureCandidate.uses the exact producer pull request head" time="0.2186" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="reads the current main SHA when no pull request is supplied" name="Resolve-ReleaseFixtureCandidate.reads the current main SHA when no pull request is supplied" time="0.0113" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="rejects a fork even when the head SHA is available" name="Resolve-ReleaseFixtureCandidate.rejects a fork even when the head SHA is available" time="0.0306" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="rejects a pull request not targeting main" name="Resolve-ReleaseFixtureCandidate.rejects a pull request not targeting main" time="0.0103" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="rejects a closed pull request" name="Resolve-ReleaseFixtureCandidate.rejects a closed pull request" time="0.0374" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="rejects an arbitrary ref in place of a number before making a request" name="Resolve-ReleaseFixtureCandidate.rejects an arbitrary ref in place of a number before making a request" time="0.0277" asserts="0" success="True" result="Success" executed="True" />
+            </results>
+          </test-suite>
+          <test-suite type="TestFixture" name="Find-ReleaseFixtureReport" executed="True" result="Success" success="True" time="0.4791" asserts="0" description="Find-ReleaseFixtureReport">
+            <results>
+              <test-case description="selects the exact labeled report instead of older or unrelated reports" name="Find-ReleaseFixtureReport.selects the exact labeled report instead of older or unrelated reports" time="0.027" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="does not accept a report that copies the bot login with a different author ID" name="Find-ReleaseFixtureReport.does not accept a report that copies the bot login with a different author ID" time="0.0052" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="accepts an opened missing-decision report with no tag and a failed workflow" name="Find-ReleaseFixtureReport.accepts an opened missing-decision report with no tag and a failed workflow" time="0.0067" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="does not accept a report for another push SHA" name="Find-ReleaseFixtureReport.does not accept a report for another push SHA" time="0.0036" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="accepts successful push evidence at the exact squash SHA despite workflow failure" name="Find-ReleaseFixtureReport.accepts successful push evidence at the exact squash SHA despite workflow failure" time="0.0041" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="rejects a staged push report without its published stable tag" name="Find-ReleaseFixtureReport.rejects a staged push report without its published stable tag" time="0.0095" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="reports the stable tag from a verified staged push" name="Find-ReleaseFixtureReport.reports the stable tag from a verified staged push" time="0.0027" asserts="0" success="True" result="Success" executed="True" />
+              <test-suite type="ParameterizedTest" name="Find-ReleaseFixtureReport.rejects &lt;Name&gt; on the latest matching report" executed="True" result="Success" success="True" time="0.04" asserts="0" description="rejects &lt;Name&gt; on the latest matching report">
+                <results>
+                  <test-case description="rejects a different tested SHA on the latest matching report" name="Find-ReleaseFixtureReport.rejects a different tested SHA on the latest matching report" time="0.0172" asserts="0" success="True" result="Success" executed="True" />
+                  <test-case description="rejects a string in place of a boolean on the latest matching report" name="Find-ReleaseFixtureReport.rejects a string in place of a boolean on the latest matching report" time="0.0119" asserts="0" success="True" result="Success" executed="True" />
+                  <test-case description="rejects a failed verification on the latest matching report" name="Find-ReleaseFixtureReport.rejects a failed verification on the latest matching report" time="0.0047" asserts="0" success="True" result="Success" executed="True" />
+                  <test-case description="rejects an unsuccessful oracle on the latest matching report" name="Find-ReleaseFixtureReport.rejects an unsuccessful oracle on the latest matching report" time="0.0033" asserts="0" success="True" result="Success" executed="True" />
+                  <test-case description="rejects a run URL outside the fixture on the latest matching report" name="Find-ReleaseFixtureReport.rejects a run URL outside the fixture on the latest matching report" time="0.0029" asserts="0" success="True" result="Success" executed="True" />
+                </results>
+              </test-suite>
+              <test-suite type="ParameterizedTest" name="Find-ReleaseFixtureReport.rejects a non-null tag in a &lt;Name&gt; report" executed="True" result="Success" success="True" time="0.0142" asserts="0" description="rejects a non-null tag in a &lt;Name&gt; report">
+                <results>
+                  <test-case description="rejects a non-null tag in a pull request report" name="Find-ReleaseFixtureReport.rejects a non-null tag in a pull request report" time="0.0068" asserts="0" success="True" result="Success" executed="True" />
+                  <test-case description="rejects a non-null tag in a preview push report" name="Find-ReleaseFixtureReport.rejects a non-null tag in a preview push report" time="0.0044" asserts="0" success="True" result="Success" executed="True" />
+                  <test-case description="rejects a non-null tag in a skip push report" name="Find-ReleaseFixtureReport.rejects a non-null tag in a skip push report" time="0.003" asserts="0" success="True" result="Success" executed="True" />
+                </results>
+              </test-suite>
+            </results>
+          </test-suite>
+          <test-suite type="TestFixture" name="Start-ReleaseFixtureCase" executed="True" result="Success" success="True" time="0.6954" asserts="0" description="Start-ReleaseFixtureCase">
+            <results>
+              <test-case description="uses initial with no published stable release and adds only the candidate case" name="Start-ReleaseFixtureCase.uses initial with no published stable release and adds only the candidate case" time="0.1032" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="uses the peeled commit of the greatest published stable tag" name="Start-ReleaseFixtureCase.uses the peeled commit of the greatest published stable tag" time="0.037" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="refuses to write when a fixture pull request is already open" name="Start-ReleaseFixtureCase.refuses to write when a fixture pull request is already open" time="0.0118" asserts="0" success="True" result="Success" executed="True" />
+              <test-suite type="ParameterizedTest" name="Start-ReleaseFixtureCase.refuses &lt;Name&gt; until main itself is the published stable source" executed="True" result="Success" success="True" time="0.0607" asserts="0" description="refuses &lt;Name&gt; until main itself is the published stable source">
+                <results>
+                  <test-case description="refuses configured-default until main itself is the published stable source" name="Start-ReleaseFixtureCase.refuses configured-default until main itself is the published stable source" time="0.0384" asserts="0" success="True" result="Success" executed="True" />
+                  <test-case description="refuses missing-decision until main itself is the published stable source" name="Start-ReleaseFixtureCase.refuses missing-decision until main itself is the published stable source" time="0.0224" asserts="0" success="True" result="Success" executed="True" />
+                </results>
+              </test-suite>
+            </results>
+          </test-suite>
+          <test-suite type="TestFixture" name="Get-MergedReleaseFixtureCase" executed="True" result="Success" success="True" time="0.7446" asserts="0" description="Get-MergedReleaseFixtureCase">
+            <results>
+              <test-case description="binds the case and head to the exact merged source" name="Get-MergedReleaseFixtureCase.binds the case and head to the exact merged source" time="0.0197" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="refuses a pull request that was only closed" name="Get-MergedReleaseFixtureCase.refuses a pull request that was only closed" time="0.0084" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="refuses a two-parent merge commit" name="Get-MergedReleaseFixtureCase.refuses a two-parent merge commit" time="0.0083" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="refuses a different case payload at the merge SHA" name="Get-MergedReleaseFixtureCase.refuses a different case payload at the merge SHA" time="0.0095" asserts="0" success="True" result="Success" executed="True" />
+            </results>
+          </test-suite>
+        </results>
+      </test-suite>
+      <test-suite type="TestFixture" name="C:\Users\marst\.copilot\repos\copilot-worktrees\Release-GHRepository\sturdy-enigma\tests\ReleaseFixturePair.Tests.ps1" executed="True" result="Success" success="True" time="0.8344" asserts="0" description="C:\Users\marst\.copilot\repos\copilot-worktrees\Release-GHRepository\sturdy-enigma\tests\ReleaseFixturePair.Tests.ps1">
+        <results>
+          <test-suite type="TestFixture" name="Baseline-first pair" executed="True" result="Success" success="True" time="0.7098" asserts="0" description="Baseline-first pair">
+            <results>
+              <test-suite type="TestFixture" name="Baseline-first pair.Start-ReleaseFixtureLegacyCase" executed="True" result="Success" success="True" time="0.2771" asserts="0" description="Baseline-first pair.Start-ReleaseFixtureLegacyCase">
+                <results>
+                  <test-case description="fails closed without a legacy repository ID before any request" name="Baseline-first pair.Start-ReleaseFixtureLegacyCase.fails closed without a legacy repository ID before any request" time="0.0434" asserts="0" success="True" result="Success" executed="True" />
+                  <test-case description="refuses a legacy repository with another ID before writing" name="Baseline-first pair.Start-ReleaseFixtureLegacyCase.refuses a legacy repository with another ID before writing" time="0.0499" asserts="0" success="True" result="Success" executed="True" />
+                  <test-case description="opens only the pinned one-step legacy case using the legacy token" name="Baseline-first pair.Start-ReleaseFixtureLegacyCase.opens only the pinned one-step legacy case using the legacy token" time="0.049" asserts="0" success="True" result="Success" executed="True" />
+                  <test-suite type="ParameterizedTest" name="Baseline-first pair.Start-ReleaseFixtureLegacyCase.refuses &lt;Name&gt; before writing" executed="True" result="Success" success="True" time="0.1319" asserts="0" description="refuses &lt;Name&gt; before writing">
+                    <results>
+                      <test-case description="refuses a shifted candidate main before writing" name="Baseline-first pair.Start-ReleaseFixtureLegacyCase.refuses a shifted candidate main before writing" time="0.0427" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses a candidate release before writing" name="Baseline-first pair.Start-ReleaseFixtureLegacyCase.refuses a candidate release before writing" time="0.0215" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses a legacy tag before writing" name="Baseline-first pair.Start-ReleaseFixtureLegacyCase.refuses a legacy tag before writing" time="0.0458" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses an open legacy pull request before writing" name="Baseline-first pair.Start-ReleaseFixtureLegacyCase.refuses an open legacy pull request before writing" time="0.0218" asserts="0" success="True" result="Success" executed="True" />
+                    </results>
+                  </test-suite>
+                </results>
+              </test-suite>
+              <test-suite type="TestFixture" name="Baseline-first pair.Start-ReleaseFixturePairCandidate" executed="True" result="Success" success="True" time="0.6186" asserts="0" description="Baseline-first pair.Start-ReleaseFixturePairCandidate">
+                <results>
+                  <test-case description="reuses the legacy case ID and writes only to the candidate repository" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.reuses the legacy case ID and writes only to the candidate repository" time="0.0559" asserts="0" success="True" result="Success" executed="True" />
+                  <test-suite type="ParameterizedTest" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.refuses &lt;Name&gt; before writing" executed="True" result="Success" success="True" time="0.2826" asserts="0" description="refuses &lt;Name&gt; before writing">
+                    <results>
+                      <test-case description="refuses a missing legacy report before writing" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.refuses a missing legacy report before writing" time="0.0372" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses a stale report for another head before writing" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.refuses a stale report for another head before writing" time="0.0206" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses a report with another baseline before writing" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.refuses a report with another baseline before writing" time="0.0202" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses an unsuccessful oracle before writing" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.refuses an unsuccessful oracle before writing" time="0.0224" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses a report without the stable tag before writing" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.refuses a report without the stable tag before writing" time="0.019" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses a run outside the legacy repository before writing" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.refuses a run outside the legacy repository before writing" time="0.0218" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses a tag that does not point to the squash before writing" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.refuses a tag that does not point to the squash before writing" time="0.0334" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses a second legacy release before writing" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.refuses a second legacy release before writing" time="0.0261" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses a legacy case with another action pin before writing" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.refuses a legacy case with another action pin before writing" time="0.0216" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses a shifted candidate main before writing" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.refuses a shifted candidate main before writing" time="0.0282" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="refuses a candidate release before writing" name="Baseline-first pair.Start-ReleaseFixturePairCandidate.refuses a candidate release before writing" time="0.0321" asserts="0" success="True" result="Success" executed="True" />
+                    </results>
+                  </test-suite>
+                </results>
+              </test-suite>
+              <test-suite type="TestFixture" name="Baseline-first pair.Compare-ReleaseFixturePair" executed="True" result="Success" success="True" time="0.7072" asserts="0" description="Baseline-first pair.Compare-ReleaseFixturePair">
+                <results>
+                  <test-case description="matches equal tags, case IDs, and parents with different squash commits" name="Baseline-first pair.Compare-ReleaseFixturePair.matches equal tags, case IDs, and parents with different squash commits" time="0.0346" asserts="0" success="True" result="Success" executed="True" />
+                  <test-case description="reports a release target that is not the lane squash" name="Baseline-first pair.Compare-ReleaseFixturePair.reports a release target that is not the lane squash" time="0.0119" asserts="0" success="True" result="Success" executed="True" />
+                  <test-suite type="ParameterizedTest" name="Baseline-first pair.Compare-ReleaseFixturePair.reports a &lt;Name&gt; as a visible mismatch" executed="True" result="Success" success="True" time="0.0392" asserts="0" description="reports a &lt;Name&gt; as a visible mismatch">
+                    <results>
+                      <test-case description="reports a tag mismatch as a visible mismatch" name="Baseline-first pair.Compare-ReleaseFixturePair.reports a tag mismatch as a visible mismatch" time="0.0262" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="reports a case ID mismatch as a visible mismatch" name="Baseline-first pair.Compare-ReleaseFixturePair.reports a case ID mismatch as a visible mismatch" time="0.0066" asserts="0" success="True" result="Success" executed="True" />
+                      <test-case description="reports a parent mismatch as a visible mismatch" name="Baseline-first pair.Compare-ReleaseFixturePair.reports a parent mismatch as a visible mismatch" time="0.0064" asserts="0" success="True" result="Success" executed="True" />
+                    </results>
+                  </test-suite>
+                </results>
+              </test-suite>
+            </results>
+          </test-suite>
+        </results>
+      </test-suite>
+    </results>
+  </test-suite>
+</test-results>
