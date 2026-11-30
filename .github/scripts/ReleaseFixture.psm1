@@ -614,7 +614,8 @@ function Add-ReleaseFixtureLabel {
     }
     $laneInfo = Get-ReleaseFixtureLane -Name ($Case['lane'] ?? 'Candidate')
     $body = @{ labels = @($Case.label) }
-    $labels = @(Invoke-ReleaseFixtureRequest -Method POST -Path "$($laneInfo.Api)/issues/$($Case.number)/labels" -TokenVariable $laneInfo.TokenVariable -Body $body)
+    $labelPath = "$($laneInfo.Api)/issues/$($Case.number)/labels"
+    $labels = @(Invoke-ReleaseFixtureRequest -Method POST -Path $labelPath -TokenVariable $laneInfo.TokenVariable -Body $body)
     if ($labels.Count -eq 0 -or $Case.label -cnotin $labels.name) {
         throw "GitHub did not attach label '$($Case.label)' to $($Case.url)."
     }
@@ -791,7 +792,8 @@ function Wait-ReleaseFixtureReport {
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
     $limit = [TimeSpan]::FromMinutes(10)
     while ($elapsed.Elapsed -lt $limit) {
-        $comments = @(Invoke-ReleaseFixtureRequest -Path "$($laneInfo.Api)/issues/$($Case.number)/comments" -Paged -TokenVariable $laneInfo.TokenVariable)
+        $commentPath = "$($laneInfo.Api)/issues/$($Case.number)/comments"
+        $comments = @(Invoke-ReleaseFixtureRequest -Path $commentPath -Paged -TokenVariable $laneInfo.TokenVariable)
         if ($elapsed.Elapsed -ge $limit) {
             break
         }
@@ -920,15 +922,32 @@ function Compare-ReleaseFixturePair {
         [System.Collections.IDictionary] $Candidate
     )
 
+    $targetMatch = $Legacy.release.target -ceq $Legacy.case.source -and $Candidate.release.target -ceq $Candidate.case.source
     $rows = @(
-        @{ check = 'Case ID'; legacy = $Legacy.case.caseId; candidate = $Candidate.case.caseId
-            match = $Legacy.case.caseId -ceq $Candidate.case.caseId }
-        @{ check = 'Squash parent'; legacy = $Legacy.case.parent; candidate = $Candidate.case.parent
-            match = $Legacy.case.parent -ceq $Candidate.case.parent }
-        @{ check = 'Stable tag'; legacy = $Legacy.release.tag; candidate = $Candidate.release.tag
-            match = $Legacy.release.tag -ceq $Candidate.release.tag }
-        @{ check = 'Release target is the lane squash'; legacy = $Legacy.release.target; candidate = $Candidate.release.target
-            match = $Legacy.release.target -ceq $Legacy.case.source -and $Candidate.release.target -ceq $Candidate.case.source }
+        @{
+            check     = 'Case ID'
+            legacy    = $Legacy.case.caseId
+            candidate = $Candidate.case.caseId
+            match     = $Legacy.case.caseId -ceq $Candidate.case.caseId
+        }
+        @{
+            check     = 'Squash parent'
+            legacy    = $Legacy.case.parent
+            candidate = $Candidate.case.parent
+            match     = $Legacy.case.parent -ceq $Candidate.case.parent
+        }
+        @{
+            check     = 'Stable tag'
+            legacy    = $Legacy.release.tag
+            candidate = $Candidate.release.tag
+            match     = $Legacy.release.tag -ceq $Candidate.release.tag
+        }
+        @{
+            check     = 'Release target is the lane squash'
+            legacy    = $Legacy.release.target
+            candidate = $Candidate.release.target
+            match     = $targetMatch
+        }
     )
     @{ rows = $rows; match = @($rows | Where-Object { -not $_.match }).Count -eq 0 }
 }

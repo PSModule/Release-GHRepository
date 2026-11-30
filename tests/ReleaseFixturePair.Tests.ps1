@@ -20,6 +20,7 @@ BeforeAll {
             .SYNOPSIS
             Create an anonymous bot report comment with selected field overrides.
         #>
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'In-memory.')]
         [OutputType([hashtable])]
         param(
             [Parameter(Mandatory)]
@@ -55,6 +56,7 @@ BeforeAll {
             .SYNOPSIS
             Create the anonymous state of one fixture repository.
         #>
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'In-memory.')]
         [OutputType([hashtable])]
         param(
             [Parameter(Mandatory)]
@@ -178,7 +180,7 @@ Describe 'Baseline-first pair' {
         $env:LEGACY_FIXTURE_REPOSITORY_ID = $null
     }
 
-    Context 'Start-ReleaseFixtureLegacyCase' {
+    Describe 'Start-ReleaseFixtureLegacyCase' {
         It 'fails closed without a legacy repository ID before any request' {
             $env:LEGACY_FIXTURE_REPOSITORY_ID = $null
             { Start-ReleaseFixtureLegacyCase -CaseId '123-1' } | Should -Throw '*LEGACY_FIXTURE_REPOSITORY_ID*'
@@ -192,11 +194,26 @@ Describe 'Baseline-first pair' {
         }
 
         It 'refuses <Name> before writing' -ForEach @(
-            @{ Name = 'a shifted candidate main'; Setup = { $script:legacy.main = 'f' * 40 }; Error = '*expected commit*' }
-            @{ Name = 'a candidate release'; Setup = { $script:cand.releases = @(@{ tag_name = 'v1.0.0' }) }; Error = '*no releases*' }
-            @{ Name = 'a legacy tag'; Setup = { $script:legacy.tags = @(@{ ref = 'refs/tags/v1.0.0' }) }; Error = '*no releases*' }
-            @{ Name = 'an open legacy pull request'; Setup = { $script:legacy.open = @(@{ number = 3; head = @{ ref = 'release-fixture/1-1' } }) }
-                Error = '*already open*' }
+            @{
+                Name  = 'a shifted candidate main'
+                Setup = { $script:legacy.main = 'f' * 40 }
+                Error = '*expected commit*'
+            }
+            @{
+                Name  = 'a candidate release'
+                Setup = { $script:cand.releases = @(@{ tag_name = 'v1.0.0' }) }
+                Error = '*no releases*'
+            }
+            @{
+                Name  = 'a legacy tag'
+                Setup = { $script:legacy.tags = @(@{ ref = 'refs/tags/v1.0.0' }) }
+                Error = '*no releases*'
+            }
+            @{
+                Name  = 'an open legacy pull request'
+                Setup = { $script:legacy.open = @(@{ number = 3; head = @{ ref = 'release-fixture/1-1' } }) }
+                Error = '*already open*'
+            }
         ) {
             $script:legacy.releases = @()
             $script:legacy.tags = @()
@@ -222,30 +239,70 @@ Describe 'Baseline-first pair' {
         }
     }
 
-    Context 'Start-ReleaseFixturePairCandidate' {
+    Describe 'Start-ReleaseFixturePairCandidate' {
         It 'refuses <Name> before writing' -ForEach @(
-            @{ Name = 'a missing legacy report'; Setup = { $script:legacy.comments = @() }; Error = '*No matching*' }
-            @{ Name = 'a stale report for another head'
-                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ head = 'f' * 40 }) }; Error = '*No matching*' }
-            @{ Name = 'a report with another baseline'
-                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ candidate = $script:candidate }) }; Error = '*No matching*' }
-            @{ Name = 'an unsuccessful oracle'
-                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ oracle = 'failure' }) }; Error = '*oracle*' }
-            @{ Name = 'a report without the stable tag'
-                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ tag = $null }) }; Error = '*stable tag*' }
-            @{ Name = 'a run outside the legacy repository'
-                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ run = 'https://github.com/PSModule/Release-GHRepository-Test/actions/runs/60' }) }
-                Error = '*run URL*' }
-            @{ Name = 'a tag that does not point to the squash'
-                Setup = { $script:legacy.tagSha['v0.1.0'] = 'f' * 40 }; Error = '*not the squash*' }
-            @{ Name = 'a second legacy release'
-                Setup = { $script:legacy.releases += @{ tag_name = 'v0.1.1'; draft = $false; prerelease = $false } }; Error = '*only the stable release*' }
-            @{ Name = 'a legacy case with another action pin'
-                Setup = { $script:legacy.cases[$script:legacySquash] = @{ scenario = 'one-step'; candidate = $script:candidate }
-                    $script:legacy.cases[$script:legacyHead] = @{ scenario = 'one-step'; candidate = $script:candidate } }
-                Error = '*pinned baseline*' }
-            @{ Name = 'a shifted candidate main'; Setup = { $script:cand.main = 'f' * 40 }; Error = '*legacy squash parent*' }
-            @{ Name = 'a candidate release'; Setup = { $script:cand.releases = @(@{ tag_name = 'v1.0.0' }) }; Error = '*no releases*' }
+            @{
+                Name  = 'a missing legacy report'
+                Setup = { $script:legacy.comments = @() }
+                Error = '*No matching*'
+            }
+            @{
+                Name  = 'a stale report for another head'
+                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ head = 'f' * 40 }) }
+                Error = '*No matching*'
+            }
+            @{
+                Name  = 'a report with another baseline'
+                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ candidate = $script:candidate }) }
+                Error = '*No matching*'
+            }
+            @{
+                Name  = 'an unsuccessful oracle'
+                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ oracle = 'failure' }) }
+                Error = '*oracle*'
+            }
+            @{
+                Name  = 'a report without the stable tag'
+                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ tag = $null }) }
+                Error = '*stable tag*'
+            }
+            @{
+                Name  = 'a run outside the legacy repository'
+                Setup = {
+                    $run = 'https://github.com/PSModule/Release-GHRepository-Test/actions/runs/60'
+                    $script:legacy.comments = @(New-TestReport -Fields @{ run = $run })
+                }
+                Error = '*run URL*'
+            }
+            @{
+                Name  = 'a tag that does not point to the squash'
+                Setup = { $script:legacy.tagSha['v0.1.0'] = 'f' * 40 }
+                Error = '*not the squash*'
+            }
+            @{
+                Name  = 'a second legacy release'
+                Setup = { $script:legacy.releases += @{ tag_name = 'v0.1.1'; draft = $false; prerelease = $false } }
+                Error = '*only the stable release*'
+            }
+            @{
+                Name  = 'a legacy case with another action pin'
+                Setup = {
+                    $other = @{ scenario = 'one-step'; candidate = $script:candidate }
+                    $script:legacy.cases[$script:legacySquash] = $other
+                    $script:legacy.cases[$script:legacyHead] = $other
+                }
+                Error = '*pinned baseline*'
+            }
+            @{
+                Name  = 'a shifted candidate main'
+                Setup = { $script:cand.main = 'f' * 40 }
+                Error = '*legacy squash parent*'
+            }
+            @{
+                Name  = 'a candidate release'
+                Setup = { $script:cand.releases = @(@{ tag_name = 'v1.0.0' }) }
+                Error = '*no releases*'
+            }
         ) {
             & $Setup
             { Start-ReleaseFixturePairCandidate -LegacyPullRequest '7' -Candidate $script:candidate } | Should -Throw $Error
@@ -266,7 +323,7 @@ Describe 'Baseline-first pair' {
         }
     }
 
-    Context 'Compare-ReleaseFixturePair' {
+    Describe 'Compare-ReleaseFixturePair' {
         BeforeEach {
             $script:evidence = {
                 param($Case, $Squash, $Tag)

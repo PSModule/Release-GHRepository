@@ -114,7 +114,10 @@ switch ($Mode) {
         )
         foreach ($lane in 'legacy', 'candidate') {
             $item = $pair[$lane]
-            $lines += "| $lane | [#$($item.case.number)]($($item.case.url)) | $($item.case.candidate) | $($item.case.source) | $($item.case.parent) | $($item.release.tag) | [$($item.report.run)]($($item.report.run)) |"
+            $caseLink = "[#$($item.case.number)]($($item.case.url))"
+            $runLink = "[$($item.report.run)]($($item.report.run))"
+            $cells = @($lane, $caseLink, $item.case.candidate, $item.case.source, $item.case.parent, $item.release.tag, $runLink)
+            $lines += "| $($cells -join ' | ') |"
         }
         $lines += ''
         $lines += '| Check | Legacy | Candidate | Result |'
