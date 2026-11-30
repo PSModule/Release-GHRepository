@@ -64,7 +64,9 @@ Minimum setup:
 3. Approve and squash merge the candidate pull request. Run `compare` with both pull request numbers.
 
 The job summary lists the action SHAs, pull requests, run URLs, squash commits, and tags. It shows every comparison, including a
-mismatch in the case ID, squash parent, stable tag, or release target. A mismatch fails the job after the summary is written.
+mismatch in the case ID, squash parent, stable tag, or release target. A mismatch fails the job after the summary is written. Other
+validation failures stop the job before the summary: a missing, stale, or invalid report, a release or tag that is not the only one in
+its repository, or a tag that does not match the report.
 
 Each step mints separate repository-scoped tokens. A token can write only to the lane that the step starts. All other tokens are read-only.
 The workflow shares the concurrency group of Fixture Test, so only one fixture workflow runs at a time.

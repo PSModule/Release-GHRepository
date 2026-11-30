@@ -214,6 +214,11 @@ Describe 'Baseline-first pair' {
                 Setup = { $script:legacy.open = @(@{ number = 3; head = @{ ref = 'release-fixture/1-1' } }) }
                 Error = '*already open*'
             }
+            @{
+                Name  = 'an open candidate fixture pull request'
+                Setup = { $script:cand.open = @(@{ number = 4; head = @{ ref = 'release-fixture/2-1' } }) }
+                Error = '*already open*'
+            }
         ) {
             $script:legacy.releases = @()
             $script:legacy.tags = @()
@@ -320,6 +325,54 @@ Describe 'Baseline-first pair' {
             $writes.Path | Should -Not -Match 'Legacy'
             @($script:calls | Where-Object { $_.Path -like "$script:legacyApi*" }).Token | Select-Object -Unique |
                 Should -BeExactly 'LEGACY_GH_TOKEN'
+        }
+    }
+
+    Describe 'Get-ReleaseFixturePairEvidence' {
+        BeforeEach {
+            $repo = @{ id = 1477027955; full_name = $script:cand.name }
+            $script:cand.pull = @{
+                state            = 'closed'
+                merged           = $true
+                number           = 7
+                commits          = 1
+                merge_commit_sha = $script:candidateSquash
+                user             = $script:shelly
+                base             = @{ ref = 'main'; repo = $repo }
+                head             = @{ ref = 'release-fixture/123-1'; repo = $repo; sha = $script:candidateHead }
+            }
+            $script:cand.squash = @{
+                sha     = $script:candidateSquash
+                parents = @(@{ sha = $script:mainSha })
+                files   = @(@{ filename = 'tests/cases/123-1.json'; status = 'added' })
+            }
+            $payload = @{ scenario = 'one-step'; candidate = $script:candidate }
+            $script:cand.cases = @{ $script:candidateHead = $payload; $script:candidateSquash = $payload }
+            $report = New-TestReport -Fields @{
+                candidate    = $script:candidate
+                event        = 'push'
+                activity     = $null
+                head         = $script:candidateHead
+                source       = $script:candidateSquash
+                testedSource = $script:candidateSquash
+                run          = 'https://github.com/PSModule/Release-GHRepository-Test/actions/runs/61'
+            }
+            $script:cand.comments = @($report)
+            $script:cand.releases = @(@{ tag_name = 'v0.1.0'; draft = $false; prerelease = $false })
+            $script:cand.tags = @(@{ ref = 'refs/tags/v0.1.0' })
+            $script:cand.tagSha = @{ 'v0.1.0' = $script:candidateSquash }
+        }
+
+        It 'passes when both lanes agree' {
+            $result = Get-ReleaseFixturePairEvidence -LegacyPullRequest '7' -CandidatePullRequest '7'
+            $result.comparison.match | Should -BeTrue
+        }
+
+        It 'returns a tag that points to another commit so the comparison can show it' {
+            $script:cand.tagSha['v0.1.0'] = 'f' * 40
+            $result = Get-ReleaseFixturePairEvidence -LegacyPullRequest '7' -CandidatePullRequest '7'
+            $result.comparison.match | Should -BeFalse
+            @($result.comparison.rows | Where-Object { -not $_.match }).check | Should -Contain 'Release target is the lane squash'
         }
     }
 

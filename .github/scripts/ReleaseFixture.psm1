@@ -417,7 +417,11 @@ function Assert-ReleaseFixtureStableRelease {
 
         [Parameter()]
         [ValidateSet('Candidate', 'Legacy')]
-        [string] $Lane = 'Candidate'
+        [string] $Lane = 'Candidate',
+
+        # Return a tag target that differs from the squash so the comparison can show it.
+        [Parameter()]
+        [switch] $AllowTargetMismatch
     )
 
     $laneInfo = Get-ReleaseFixtureLane -Name $Lane
@@ -431,7 +435,7 @@ function Assert-ReleaseFixtureStableRelease {
         throw "The $($laneInfo.Name) fixture repository must have only the stable release and tag $Tag."
     }
     $target = Resolve-ReleaseFixtureTagCommit -Tag $Tag -Lane $Lane
-    if ($target -cne $Source) {
+    if ($target -cne $Source -and -not $AllowTargetMismatch) {
         throw "The $($laneInfo.Name) tag $Tag points to $target, not the squash commit $Source."
     }
     @{ tag = $Tag; target = $target }
@@ -849,6 +853,11 @@ function Start-ReleaseFixtureLegacyCase {
 
     $null = Get-ReleaseFixtureLane -Name 'Legacy'
     Assert-ReleaseFixtureRepository -Lane 'Candidate'
+    foreach ($open in (Invoke-ReleaseFixtureRequest -Path "$fixtureApi/pulls?state=open" -Paged)) {
+        if ($open.head.ref -clike 'release-fixture/*') {
+            throw "Candidate fixture pull request #$($open.number) is already open. Finish or close it before starting the pair."
+        }
+    }
     $main = Get-ReleaseFixtureMain -RepositoryApi $fixtureApi
     $null = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/contents/${legacyWorkflowPath}?ref=$main"
     Assert-ReleaseFixtureEmptyInventory -Lane 'Candidate'
@@ -866,7 +875,10 @@ function Get-ReleaseFixtureLegacyEvidence {
     param(
         [Parameter(Mandatory)]
         [ValidatePattern('\A[1-9][0-9]*\z')]
-        [string] $PullRequest
+        [string] $PullRequest,
+
+        [Parameter()]
+        [switch] $AllowTargetMismatch
     )
 
     $case = Get-MergedReleaseFixtureCase -PullRequest $PullRequest -Lane 'Legacy'
@@ -874,7 +886,7 @@ function Get-ReleaseFixtureLegacyEvidence {
         throw "The legacy case must use the one-step scenario with the pinned baseline $legacyBaseline. See $($case.url)."
     }
     $report = Find-SingleReleaseFixtureReport -Case $case
-    $release = Assert-ReleaseFixtureStableRelease -Tag $report.tag -Source $case.source -Lane 'Legacy'
+    $release = Assert-ReleaseFixtureStableRelease -Tag $report.tag -Source $case.source -Lane 'Legacy' -AllowTargetMismatch:$AllowTargetMismatch
     @{ case = $case; report = $report; release = $release }
 }
 
@@ -969,13 +981,13 @@ function Get-ReleaseFixturePairEvidence {
         [string] $CandidatePullRequest
     )
 
-    $legacy = Get-ReleaseFixtureLegacyEvidence -PullRequest $LegacyPullRequest
+    $legacy = Get-ReleaseFixtureLegacyEvidence -PullRequest $LegacyPullRequest -AllowTargetMismatch
     $case = Get-MergedReleaseFixtureCase -PullRequest $CandidatePullRequest -Lane 'Candidate'
     if ($case.scenario -cne 'one-step') {
         throw "The candidate case must use the one-step scenario. See $($case.url)."
     }
     $report = Wait-ReleaseFixtureReport -Case $case
-    $release = Assert-ReleaseFixtureStableRelease -Tag $report.tag -Source $case.source -Lane 'Candidate'
+    $release = Assert-ReleaseFixtureStableRelease -Tag $report.tag -Source $case.source -Lane 'Candidate' -AllowTargetMismatch
     $candidate = @{ case = $case; report = $report; release = $release }
     @{
         legacy     = $legacy
