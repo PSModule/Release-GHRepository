@@ -10,10 +10,9 @@ BeforeAll {
     $script:legacySquash = 'd' * 40
     $script:candidateHead = 'e' * 40
     $script:candidateSquash = '9' * 40
-    $script:candidateApi = '/repos/PSModule/Release-GHRepository-Test'
-    $script:legacyApi = '/repos/PSModule/Release-GHRepository-Test-Legacy'
+    $script:fixtureApi = '/repos/PSModule/Release-GHRepository-Test'
+    $script:fixtureUrl = 'https://github.com/PSModule/Release-GHRepository-Test'
     $script:shelly = @{ id = 314722336; login = 'psmodule-s-shelly[bot]'; type = 'Bot' }
-    $script:workflowPath = '.github/workflows/Legacy-Release-Test.yml'
 
     function New-TestReport {
         <#
@@ -39,8 +38,8 @@ BeforeAll {
             testedSource = $script:legacySquash
             verified     = $true
             oracle       = 'success'
-            run          = 'https://github.com/PSModule/Release-GHRepository-Test-Legacy/actions/runs/60'
-            tag          = 'v0.1.0'
+            run          = "$script:fixtureUrl/actions/runs/60"
+            tag          = 'v0.0.1'
         }
         foreach ($key in $Fields.Keys) {
             $report[$key] = $Fields[$key]
@@ -51,88 +50,94 @@ BeforeAll {
         }
     }
 
-    function New-TestLane {
+    function New-TestPull {
         <#
             .SYNOPSIS
-            Create the anonymous state of one fixture repository.
+            Create an anonymous merged fixture pull request.
         #>
         [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'In-memory.')]
         [OutputType([hashtable])]
         param(
             [Parameter(Mandatory)]
-            [string] $Name,
+            [int] $Number,
 
             [Parameter(Mandatory)]
-            [long] $Id
+            [string] $CaseId,
+
+            [Parameter(Mandatory)]
+            [string] $Head,
+
+            [Parameter(Mandatory)]
+            [string] $Squash
         )
 
+        $repo = @{ id = 1477027955; full_name = 'PSModule/Release-GHRepository-Test' }
         @{
-            name     = $Name
-            id       = $Id
-            main     = $script:mainSha
-            releases = @()
-            tags     = @()
-            open     = @()
-            pull     = $null
-            squash   = $null
-            cases    = @{}
-            comments = @()
-            tagSha   = @{}
+            state            = 'closed'
+            merged           = $true
+            number           = $Number
+            commits          = 1
+            merge_commit_sha = $Squash
+            user             = $script:shelly
+            base             = @{ ref = 'main'; repo = $repo }
+            head             = @{ ref = "release-fixture/$CaseId"; repo = $repo; sha = $Head }
         }
     }
 }
 
-Describe 'Baseline-first pair' {
+Describe 'Baseline-first pair in one fixture repository' {
     BeforeEach {
-        $env:LEGACY_FIXTURE_REPOSITORY_ID = '777'
+        $env:LEGACY_FIXTURE_REPOSITORY_ID = $null
+        $env:LEGACY_GH_TOKEN = $null
         $script:calls = @()
-        $script:legacy = New-TestLane -Name 'PSModule/Release-GHRepository-Test-Legacy' -Id 777
-        $script:cand = New-TestLane -Name 'PSModule/Release-GHRepository-Test' -Id 1477027955
-        $script:cand.defaultBranch = 'main'
-        $script:legacy.defaultBranch = 'main'
-
-        # A merged legacy pull request with its report, release, and tag.
-        $legacyRepo = @{ id = 777; full_name = $script:legacy.name }
-        $script:legacy.pull = @{
-            state            = 'closed'
-            merged           = $true
-            number           = 7
-            commits          = 1
-            merge_commit_sha = $script:legacySquash
-            user             = $script:shelly
-            base             = @{ ref = 'main'; repo = $legacyRepo }
-            head             = @{ ref = 'release-fixture/123-1'; repo = $legacyRepo; sha = $script:legacyHead }
+        $script:repo = @{
+            main       = $script:legacySquash
+            releases   = @(@{ tag_name = 'v0.0.1'; draft = $false; prerelease = $false })
+            tags       = @(@{ ref = 'refs/tags/v0.0.1' })
+            tagSha     = @{ 'v0.0.1' = $script:legacySquash }
+            open       = @()
+            workflow   = $true
+            repoId     = 1477027955
+            pulls      = @{ 7 = New-TestPull -Number 7 -CaseId '123-1' -Head $script:legacyHead -Squash $script:legacySquash }
+            squashes   = @{
+                $script:legacySquash    = @{
+                    sha     = $script:legacySquash
+                    parents = @(@{ sha = $script:mainSha })
+                    files   = @(@{ filename = 'tests/cases/123-1.json'; status = 'added' })
+                }
+                $script:candidateSquash = @{
+                    sha     = $script:candidateSquash
+                    parents = @(@{ sha = $script:legacySquash })
+                    files   = @(@{ filename = 'tests/cases/124-1.json'; status = 'added' })
+                }
+            }
+            cases      = @{
+                $script:legacyHead      = @{ scenario = 'one-step'; candidate = $script:baseline }
+                $script:legacySquash    = @{ scenario = 'one-step'; candidate = $script:baseline }
+                $script:candidateHead   = @{ scenario = 'one-step'; candidate = $script:candidate }
+                $script:candidateSquash = @{ scenario = 'one-step'; candidate = $script:candidate }
+            }
+            comments   = @{ 7 = @(New-TestReport -Fields @{}) }
         }
-        $script:legacy.squash = @{
-            sha     = $script:legacySquash
-            parents = @(@{ sha = $script:mainSha })
-            files   = @(@{ filename = 'tests/cases/123-1.json'; status = 'added' })
-        }
-        $payload = @{ scenario = 'one-step'; candidate = $script:baseline }
-        $script:legacy.cases = @{ $script:legacyHead = $payload; $script:legacySquash = $payload }
-        $script:legacy.comments = @(New-TestReport -Fields @{})
-        $script:legacy.releases = @(@{ tag_name = 'v0.1.0'; draft = $false; prerelease = $false })
-        $script:legacy.tags = @(@{ ref = 'refs/tags/v0.1.0' })
-        $script:legacy.tagSha = @{ 'v0.1.0' = $script:legacySquash }
 
         Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
             $effectiveMethod = $Method ?? 'GET'
             $script:calls += [pscustomobject] @{ Method = $effectiveMethod; Path = $Path; Token = $TokenVariable }
-            $lane = $script:cand
-            $rest = $Path.Substring($script:candidateApi.Length)
-            if ($Path -ceq $script:legacyApi -or $Path.StartsWith("$script:legacyApi/")) {
-                $lane = $script:legacy
-                $rest = $Path.Substring($script:legacyApi.Length)
+            if ($Path -cne $script:fixtureApi -and -not $Path.StartsWith("$script:fixtureApi/")) {
+                throw "Unexpected repository: $Path"
             }
-            $repoInfo = @{ id = $lane.id; full_name = $lane.name }
+            $state = $script:repo
+            $rest = $Path.Substring($script:fixtureApi.Length)
+            $repoInfo = @{ id = $state.repoId; full_name = 'PSModule/Release-GHRepository-Test' }
             switch -Regex ("$effectiveMethod $rest") {
-                '\AGET \z' { return @{ id = $lane.id; full_name = $lane.name; default_branch = $lane.defaultBranch } }
-                '\AGET /pulls\?state=open\z' { return $lane.open }
-                '\AGET /git/ref/heads/main\z' { return @{ object = @{ type = 'commit'; sha = $lane.main } } }
-                '\AGET /releases\z' { return $lane.releases }
-                '\AGET /git/matching-refs/tags\z' { return $lane.tags }
-                '\AGET /git/ref/tags/(?<tag>.+)\z' { return @{ object = @{ type = 'commit'; sha = $lane.tagSha[$Matches.tag] } } }
+                '\AGET \z' { return @{ id = $state.repoId; full_name = 'PSModule/Release-GHRepository-Test'; default_branch = 'main' } }
+                '\AGET /pulls\?state=open\z' { return $state.open }
+                '\AGET /git/ref/heads/main\z' { return @{ object = @{ type = 'commit'; sha = $state.main } } }
+                '\AGET /releases\z' { return $state.releases }
+                '\AGET /git/matching-refs/tags\z' { return $state.tags }
+                '\AGET /git/ref/tags/(?<tag>.+)\z' { return @{ object = @{ type = 'commit'; sha = $state.tagSha[$Matches.tag] } } }
                 '\AGET /git/commits/(?<sha>[0-9a-f]{40})\z' { return @{ sha = $Matches.sha } }
+                '\AGET /compare/' { return @{ status = 'ahead' } }
                 '\AGET /contents/tests/FixtureContract\.json' {
                     $json = ConvertTo-Json -Compress -Depth 4 -InputObject @{
                         schema    = 2
@@ -149,25 +154,30 @@ Describe 'Baseline-first pair' {
                     return @{ type = 'file'; encoding = 'base64'; content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)) }
                 }
                 '\AGET /contents/tests/cases/[^?]+\?ref=(?<ref>[0-9a-f]{40})\z' {
-                    $json = ConvertTo-Json -Compress -InputObject $lane.cases[$Matches.ref]
+                    $json = ConvertTo-Json -Compress -InputObject $state.cases[$Matches.ref]
                     return @{ type = 'file'; encoding = 'base64'; content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)) }
                 }
-                '\AGET /contents/\.github/workflows/Legacy-Release-Test\.yml\?ref=' { return @{ type = 'file' } }
+                '\AGET /contents/\.github/workflows/Legacy-Release-Test\.yml\?ref=' {
+                    if (-not $state.workflow) {
+                        throw 'GitHub API GET returned HTTP 404.'
+                    }
+                    return @{ type = 'file' }
+                }
                 '\AGET /labels/release%3Apatch\z' { return @{ name = 'release:patch' } }
-                '\AGET /pulls/7\z' { return $lane.pull }
-                '\AGET /commits/(?<sha>[0-9a-f]{40})\z' { return $lane.squash }
-                '\AGET /issues/7/comments\z' { return $lane.comments }
+                '\AGET /pulls/(?<number>[0-9]+)\z' { return $state.pulls[[int] $Matches.number] }
+                '\AGET /commits/(?<sha>[0-9a-f]{40})\z' { return $state.squashes[$Matches.sha] }
+                '\AGET /issues/(?<number>[0-9]+)/comments\z' { return @($state.comments[[int] $Matches.number]) }
                 '\APOST /git/refs\z' { return @{ ref = $Body.ref } }
                 '\APUT /contents/tests/cases/(?<id>[^/]+)\.json\z' {
                     $script:written = $Body
-                    return @{ commit = @{ sha = $script:candidateHead; parents = @(@{ sha = $lane.main }) } }
+                    return @{ commit = @{ sha = $script:candidateHead; parents = @(@{ sha = $state.main }) } }
                 }
                 '\APOST /pulls\z' {
                     return @{
                         number = 12
                         state  = 'open'
                         user   = $script:shelly
-                        base   = @{ ref = 'main'; repo = $repoInfo; sha = $lane.main }
+                        base   = @{ ref = 'main'; repo = $repoInfo; sha = $state.main }
                         head   = @{ ref = $Body.head; repo = $repoInfo; sha = $script:candidateHead }
                     }
                 }
@@ -176,68 +186,38 @@ Describe 'Baseline-first pair' {
         }
     }
 
-    AfterEach {
-        $env:LEGACY_FIXTURE_REPOSITORY_ID = $null
-    }
-
     Describe 'Start-ReleaseFixtureLegacyCase' {
-        It 'fails closed without a legacy repository ID before any request' {
-            $env:LEGACY_FIXTURE_REPOSITORY_ID = $null
-            { Start-ReleaseFixtureLegacyCase -CaseId '123-1' } | Should -Throw '*LEGACY_FIXTURE_REPOSITORY_ID*'
-            Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly
-        }
-
-        It 'refuses a legacy repository with another ID before writing' {
-            $env:LEGACY_FIXTURE_REPOSITORY_ID = '778'
-            { Start-ReleaseFixtureLegacyCase -CaseId '123-1' } | Should -Throw '*identity*'
-            @($script:calls | Where-Object Method -In 'POST', 'PUT').Count | Should -Be 0
+        BeforeEach {
+            $script:repo.main = $script:mainSha
+            $script:repo.releases = @()
+            $script:repo.tags = @()
+            $script:repo.tagSha = @{}
         }
 
         It 'refuses <Name> before writing' -ForEach @(
+            @{ Name = 'a release'; Setup = { $script:repo.releases = @(@{ tag_name = 'v1.0.0' }) }; Error = '*no releases*' }
+            @{ Name = 'a tag'; Setup = { $script:repo.tags = @(@{ ref = 'refs/tags/v1.0.0' }) }; Error = '*no releases*' }
             @{
-                Name  = 'a shifted candidate main'
-                Setup = { $script:legacy.main = 'f' * 40 }
-                Error = '*expected commit*'
-            }
-            @{
-                Name  = 'a candidate release'
-                Setup = { $script:cand.releases = @(@{ tag_name = 'v1.0.0' }) }
-                Error = '*no releases*'
-            }
-            @{
-                Name  = 'a legacy tag'
-                Setup = { $script:legacy.tags = @(@{ ref = 'refs/tags/v1.0.0' }) }
-                Error = '*no releases*'
-            }
-            @{
-                Name  = 'an open legacy pull request'
-                Setup = { $script:legacy.open = @(@{ number = 3; head = @{ ref = 'release-fixture/1-1' } }) }
+                Name  = 'an open fixture pull request'
+                Setup = { $script:repo.open = @(@{ number = 3; head = @{ ref = 'release-fixture/1-1' } }) }
                 Error = '*already open*'
             }
-            @{
-                Name  = 'an open candidate fixture pull request'
-                Setup = { $script:cand.open = @(@{ number = 4; head = @{ ref = 'release-fixture/2-1' } }) }
-                Error = '*already open*'
-            }
+            @{ Name = 'a fixture without the legacy workflow'; Setup = { $script:repo.workflow = $false }; Error = '*HTTP 404*' }
+            @{ Name = 'another repository identity'; Setup = { $script:repo.repoId = 5 }; Error = '*identity*' }
         ) {
-            $script:legacy.releases = @()
-            $script:legacy.tags = @()
             & $Setup
             { Start-ReleaseFixtureLegacyCase -CaseId '123-1' } | Should -Throw $Error
             @($script:calls | Where-Object Method -In 'POST', 'PUT').Count | Should -Be 0
         }
 
-        It 'opens only the pinned one-step legacy case using the legacy token' {
-            $script:legacy.releases = @()
-            $script:legacy.tags = @()
+        It 'opens only the pinned one-step case with the one fixture token' {
             $result = Start-ReleaseFixtureLegacyCase -CaseId '123-1'
             $result.lane | Should -BeExactly 'Legacy'
             $result.candidate | Should -BeExactly $script:baseline
             $result.label | Should -BeExactly 'release:patch'
             $writes = @($script:calls | Where-Object Method -In 'POST', 'PUT')
             $writes.Count | Should -Be 3
-            $writes.Token | Select-Object -Unique | Should -BeExactly 'LEGACY_GH_TOKEN'
-            $writes.Path | Should -Not -Match 'Release-GHRepository-Test/'
+            $script:calls.Token | Select-Object -Unique | Should -BeExactly 'GH_TOKEN'
             $case = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($script:written.content)) | ConvertFrom-Json -AsHashtable
             $case.scenario | Should -BeExactly 'one-step'
             $case.candidate | Should -BeExactly $script:baseline
@@ -246,174 +226,170 @@ Describe 'Baseline-first pair' {
 
     Describe 'Start-ReleaseFixturePairCandidate' {
         It 'refuses <Name> before writing' -ForEach @(
-            @{
-                Name  = 'a missing legacy report'
-                Setup = { $script:legacy.comments = @() }
-                Error = '*No matching*'
-            }
+            @{ Name = 'a missing legacy report'; Setup = { $script:repo.comments[7] = @() }; Error = '*No matching*' }
             @{
                 Name  = 'a stale report for another head'
-                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ head = 'f' * 40 }) }
+                Setup = { $script:repo.comments[7] = @(New-TestReport -Fields @{ head = 'f' * 40 }) }
                 Error = '*No matching*'
             }
             @{
                 Name  = 'a report with another baseline'
-                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ candidate = $script:candidate }) }
+                Setup = { $script:repo.comments[7] = @(New-TestReport -Fields @{ candidate = $script:candidate }) }
                 Error = '*No matching*'
             }
             @{
                 Name  = 'an unsuccessful oracle'
-                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ oracle = 'failure' }) }
+                Setup = { $script:repo.comments[7] = @(New-TestReport -Fields @{ oracle = 'failure' }) }
                 Error = '*oracle*'
             }
             @{
                 Name  = 'a report without the stable tag'
-                Setup = { $script:legacy.comments = @(New-TestReport -Fields @{ tag = $null }) }
+                Setup = { $script:repo.comments[7] = @(New-TestReport -Fields @{ tag = $null }) }
                 Error = '*stable tag*'
             }
             @{
-                Name  = 'a run outside the legacy repository'
+                Name  = 'a run outside the fixture repository'
                 Setup = {
-                    $run = 'https://github.com/PSModule/Release-GHRepository-Test/actions/runs/60'
-                    $script:legacy.comments = @(New-TestReport -Fields @{ run = $run })
+                    $run = 'https://github.com/PSModule/Release-GHRepository/actions/runs/60'
+                    $script:repo.comments[7] = @(New-TestReport -Fields @{ run = $run })
                 }
                 Error = '*run URL*'
             }
             @{
-                Name  = 'a tag that does not point to the squash'
-                Setup = { $script:legacy.tagSha['v0.1.0'] = 'f' * 40 }
-                Error = '*not the squash*'
+                Name  = 'a legacy tag that is not the first patch'
+                Setup = {
+                    $script:repo.comments[7] = @(New-TestReport -Fields @{ tag = 'v0.1.0' })
+                    $script:repo.releases = @(@{ tag_name = 'v0.1.0'; draft = $false; prerelease = $false })
+                    $script:repo.tags = @(@{ ref = 'refs/tags/v0.1.0' })
+                    $script:repo.tagSha = @{ 'v0.1.0' = $script:legacySquash }
+                }
+                Error = '*v0.0.1*'
             }
+            @{ Name = 'a tag that does not point to the squash'; Setup = { $script:repo.tagSha['v0.0.1'] = 'f' * 40 }; Error = '*not the squash*' }
             @{
-                Name  = 'a second legacy release'
-                Setup = { $script:legacy.releases += @{ tag_name = 'v0.1.1'; draft = $false; prerelease = $false } }
+                Name  = 'an unrelated second release'
+                Setup = { $script:repo.releases += @{ tag_name = 'v0.0.2'; draft = $false; prerelease = $false } }
                 Error = '*only the stable release*'
             }
             @{
                 Name  = 'a legacy case with another action pin'
                 Setup = {
                     $other = @{ scenario = 'one-step'; candidate = $script:candidate }
-                    $script:legacy.cases[$script:legacySquash] = $other
-                    $script:legacy.cases[$script:legacyHead] = $other
+                    $script:repo.cases[$script:legacySquash] = $other
+                    $script:repo.cases[$script:legacyHead] = $other
                 }
                 Error = '*pinned baseline*'
             }
+            @{ Name = 'a main that moved after the legacy squash'; Setup = { $script:repo.main = 'f' * 40 }; Error = '*legacy squash*' }
             @{
-                Name  = 'a shifted candidate main'
-                Setup = { $script:cand.main = 'f' * 40 }
-                Error = '*legacy squash parent*'
-            }
-            @{
-                Name  = 'a candidate release'
-                Setup = { $script:cand.releases = @(@{ tag_name = 'v1.0.0' }) }
-                Error = '*no releases*'
+                Name  = 'an open fixture pull request'
+                Setup = { $script:repo.open = @(@{ number = 4; head = @{ ref = 'release-fixture/2-1' } }) }
+                Error = '*already open*'
             }
         ) {
             & $Setup
-            { Start-ReleaseFixturePairCandidate -LegacyPullRequest '7' -Candidate $script:candidate } | Should -Throw $Error
+            { Start-ReleaseFixturePairCandidate -LegacyPullRequest '7' -Candidate $script:candidate -CaseId '124-1' } | Should -Throw $Error
             @($script:calls | Where-Object Method -In 'POST', 'PUT').Count | Should -Be 0
         }
 
-        It 'reuses the legacy case ID and writes only to the candidate repository' {
-            $result = Start-ReleaseFixturePairCandidate -LegacyPullRequest '7' -Candidate $script:candidate
-            $result.caseId | Should -BeExactly '123-1'
+        It 'refuses <Name> before writing' -ForEach @(
+            @{ Name = 'the legacy case ID'; Candidate = ('a' * 40); CaseId = '123-1'; Error = '*different case ID*' }
+            @{ Name = 'the legacy action pin'; Candidate = '750abed0ecab02394554b610dc3aa191e75e3248'; CaseId = '124-1'; Error = '*legacy workflow*' }
+        ) {
+            { Start-ReleaseFixturePairCandidate -LegacyPullRequest '7' -Candidate $Candidate -CaseId $CaseId } | Should -Throw $Error
+            @($script:calls | Where-Object Method -In 'POST', 'PUT').Count | Should -Be 0
+        }
+
+        It 'opens a distinct case on the legacy squash with the one fixture token' {
+            $result = Start-ReleaseFixturePairCandidate -LegacyPullRequest '7' -Candidate $script:candidate -CaseId '124-1'
+            $result.caseId | Should -BeExactly '124-1'
             $result.lane | Should -BeExactly 'Candidate'
             $result.candidate | Should -BeExactly $script:candidate
             $result.activity | Should -BeExactly 'labeled'
-            $writes = @($script:calls | Where-Object Method -In 'POST', 'PUT')
-            $writes.Token | Select-Object -Unique | Should -BeExactly 'GH_TOKEN'
-            $writes.Path | Should -Not -Match 'Legacy'
-            @($script:calls | Where-Object { $_.Path -like "$script:legacyApi*" }).Token | Select-Object -Unique |
-                Should -BeExactly 'LEGACY_GH_TOKEN'
+            @($script:calls | Where-Object Method -In 'POST', 'PUT').Count | Should -Be 3
+            $script:calls.Token | Select-Object -Unique | Should -BeExactly 'GH_TOKEN'
         }
     }
 
     Describe 'Get-ReleaseFixturePairEvidence' {
         BeforeEach {
-            $repo = @{ id = 1477027955; full_name = $script:cand.name }
-            $script:cand.pull = @{
-                state            = 'closed'
-                merged           = $true
-                number           = 7
-                commits          = 1
-                merge_commit_sha = $script:candidateSquash
-                user             = $script:shelly
-                base             = @{ ref = 'main'; repo = $repo }
-                head             = @{ ref = 'release-fixture/123-1'; repo = $repo; sha = $script:candidateHead }
-            }
-            $script:cand.squash = @{
-                sha     = $script:candidateSquash
-                parents = @(@{ sha = $script:mainSha })
-                files   = @(@{ filename = 'tests/cases/123-1.json'; status = 'added' })
-            }
-            $payload = @{ scenario = 'one-step'; candidate = $script:candidate }
-            $script:cand.cases = @{ $script:candidateHead = $payload; $script:candidateSquash = $payload }
-            $report = New-TestReport -Fields @{
-                candidate    = $script:candidate
-                event        = 'push'
-                activity     = $null
-                head         = $script:candidateHead
-                source       = $script:candidateSquash
-                testedSource = $script:candidateSquash
-                run          = 'https://github.com/PSModule/Release-GHRepository-Test/actions/runs/61'
-            }
-            $script:cand.comments = @($report)
-            $script:cand.releases = @(@{ tag_name = 'v0.1.0'; draft = $false; prerelease = $false })
-            $script:cand.tags = @(@{ ref = 'refs/tags/v0.1.0' })
-            $script:cand.tagSha = @{ 'v0.1.0' = $script:candidateSquash }
+            $script:repo.main = $script:candidateSquash
+            $script:repo.pulls[12] = New-TestPull -Number 12 -CaseId '124-1' -Head $script:candidateHead -Squash $script:candidateSquash
+            $script:repo.releases += @{ tag_name = 'v0.0.2'; draft = $false; prerelease = $false }
+            $script:repo.tags += @{ ref = 'refs/tags/v0.0.2' }
+            $script:repo.tagSha['v0.0.2'] = $script:candidateSquash
+            $script:repo.comments[12] = @(
+                New-TestReport -Fields @{
+                    caseId       = '124-1'
+                    candidate    = $script:candidate
+                    event        = 'push'
+                    activity     = $null
+                    head         = $script:candidateHead
+                    source       = $script:candidateSquash
+                    testedSource = $script:candidateSquash
+                    run          = "$script:fixtureUrl/actions/runs/61"
+                    tag          = 'v0.0.2'
+                }
+            )
         }
 
-        It 'passes when both lanes agree' {
-            $result = Get-ReleaseFixturePairEvidence -LegacyPullRequest '7' -CandidatePullRequest '7'
+        It 'passes when each release is relative to its own starting version' {
+            $result = Get-ReleaseFixturePairEvidence -LegacyPullRequest '7' -CandidatePullRequest '12'
             $result.comparison.match | Should -BeTrue
+            $result.legacy.release.tag | Should -BeExactly 'v0.0.1'
+            $result.candidate.release.tag | Should -BeExactly 'v0.0.2'
+            $script:calls.Token | Select-Object -Unique | Should -BeExactly 'GH_TOKEN'
         }
 
-        It 'returns a tag that points to another commit so the comparison can show it' {
-            $script:cand.tagSha['v0.1.0'] = 'f' * 40
-            $result = Get-ReleaseFixturePairEvidence -LegacyPullRequest '7' -CandidatePullRequest '7'
+        It 'returns a candidate tag that points to another commit so the comparison can show it' {
+            $script:repo.tagSha['v0.0.2'] = 'f' * 40
+            $result = Get-ReleaseFixturePairEvidence -LegacyPullRequest '7' -CandidatePullRequest '12'
             $result.comparison.match | Should -BeFalse
-            @($result.comparison.rows | Where-Object { -not $_.match }).check | Should -Contain 'Release target is the lane squash'
+            @($result.comparison.rows | Where-Object { -not $_.match }).check | Should -Contain 'Candidate release target is its squash'
+        }
+
+        It 'returns a candidate squash that does not follow the legacy squash' {
+            $script:repo.squashes[$script:candidateSquash].parents = @(@{ sha = $script:mainSha })
+            $result = Get-ReleaseFixturePairEvidence -LegacyPullRequest '7' -CandidatePullRequest '12'
+            $result.comparison.match | Should -BeFalse
+            @($result.comparison.rows | Where-Object { -not $_.match }).check | Should -Contain 'Candidate squash parent is the legacy squash'
+        }
+
+        It 'rejects an unrelated release in the inventory' {
+            $script:repo.releases += @{ tag_name = 'v0.0.3'; draft = $false; prerelease = $false }
+            { Get-ReleaseFixturePairEvidence -LegacyPullRequest '7' -CandidatePullRequest '12' } | Should -Throw '*only the stable release*'
         }
     }
 
     Describe 'Compare-ReleaseFixturePair' {
         BeforeEach {
             $script:evidence = {
-                param($Case, $Squash, $Tag)
+                param($Case, $Parent, $Squash, $Tag)
                 @{
-                    case    = @{ caseId = $Case; parent = $script:mainSha; source = $Squash }
+                    case    = @{ caseId = $Case; parent = $Parent; source = $Squash }
                     release = @{ tag = $Tag; target = $Squash }
                 }
             }
+            $script:legacyEvidence = & $script:evidence '123-1' $script:mainSha $script:legacySquash 'v0.0.1'
         }
 
-        It 'matches equal tags, case IDs, and parents with different squash commits' {
-            $result = Compare-ReleaseFixturePair -Legacy (& $script:evidence '123-1' $script:legacySquash 'v0.1.0') `
-                -Candidate (& $script:evidence '123-1' $script:candidateSquash 'v0.1.0')
+        It 'matches a sequential patch release' {
+            $other = & $script:evidence '124-1' $script:legacySquash $script:candidateSquash 'v0.0.2'
+            $result = Compare-ReleaseFixturePair -Legacy $script:legacyEvidence -Candidate $other
             $result.match | Should -BeTrue
-            $result.rows.Count | Should -Be 4
+            $result.rows.Count | Should -Be 6
         }
 
         It 'reports a <Name> as a visible mismatch' -ForEach @(
-            @{ Name = 'tag mismatch'; Case = '123-1'; Tag = 'v0.2.0'; Parent = $null; Check = 'Stable tag' }
-            @{ Name = 'case ID mismatch'; Case = '123-2'; Tag = 'v0.1.0'; Parent = $null; Check = 'Case ID' }
-            @{ Name = 'parent mismatch'; Case = '123-1'; Tag = 'v0.1.0'; Parent = ('f' * 40); Check = 'Squash parent' }
+            @{ Name = 'repeated case ID'; Case = '123-1'; Parent = ('d' * 40); Tag = 'v0.0.2'; Check = 'Case IDs differ' }
+            @{ Name = 'wrong parent'; Case = '124-1'; Parent = ('f' * 40); Tag = 'v0.0.2'; Check = 'Candidate squash parent is the legacy squash' }
+            @{ Name = 'wrong increment'; Case = '124-1'; Parent = ('d' * 40); Tag = 'v0.1.0'; Check = 'Candidate tag is the legacy tag plus one patch' }
         ) {
-            $other = & $script:evidence $Case $script:candidateSquash $Tag
-            if ($Parent) {
-                $other.case.parent = $Parent
-            }
-            $result = Compare-ReleaseFixturePair -Legacy (& $script:evidence '123-1' $script:legacySquash 'v0.1.0') -Candidate $other
+            $other = & $script:evidence $Case $Parent $script:candidateSquash $Tag
+            $result = Compare-ReleaseFixturePair -Legacy $script:legacyEvidence -Candidate $other
             $result.match | Should -BeFalse
             @($result.rows | Where-Object { -not $_.match }).check | Should -Contain $Check
-            $result.rows.Count | Should -Be 4
-        }
-
-        It 'reports a release target that is not the lane squash' {
-            $other = & $script:evidence '123-1' $script:candidateSquash 'v0.1.0'
-            $other.release.target = 'f' * 40
-            $result = Compare-ReleaseFixturePair -Legacy (& $script:evidence '123-1' $script:legacySquash 'v0.1.0') -Candidate $other
-            $result.match | Should -BeFalse
+            $result.rows.Count | Should -Be 6
         }
     }
 }
