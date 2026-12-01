@@ -309,7 +309,10 @@ function Start-ReleaseFixtureCase {
         throw 'The fixture repository identity or default branch does not match the driver.'
     }
     foreach ($open in (Invoke-ReleaseFixtureRequest -Path "$fixtureApi/pulls?state=open" -Paged)) {
-        if ($open.head.ref -clike 'release-fixture/*' -and (Test-ReleaseFixturePullRequest -PullRequest $open)) {
+        if ($open.head.ref -clike 'release-fixture/*') {
+            if (-not (Test-ReleaseFixturePullRequest -PullRequest $open)) {
+                continue
+            }
             throw "Fixture pull request #$($open.number) is already open. Finish or close it before starting another case."
         }
     }
