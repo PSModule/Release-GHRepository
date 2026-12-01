@@ -111,7 +111,7 @@ function Get-ReleaseFixtureMain {
 function Resolve-ReleaseFixtureCandidate {
     <#
         .SYNOPSIS
-        Resolve the producer main commit or the head of an open producer pull request to main.
+        Resolve a producer commit that declares the fixture action contract.
     #>
     [OutputType([string])]
     [CmdletBinding()]
@@ -123,21 +123,70 @@ function Resolve-ReleaseFixtureCandidate {
     )
 
     if ($PullRequest -ceq '') {
-        Get-ReleaseFixtureMain -RepositoryApi $producerApi
-        return
+        $candidate = Get-ReleaseFixtureMain -RepositoryApi $producerApi
+    } else {
+        $pull = Invoke-ReleaseFixtureRequest -Path "$producerApi/pulls/$PullRequest"
+        if ($pull.number -ne $PullRequest -or $pull.state -cne 'open' -or $pull.base.ref -cne 'main' -or
+            $null -eq $pull.base.repo -or $null -eq $pull.head.repo -or
+            $pull.base.repo.full_name -cne $producerRepo -or $pull.head.repo.full_name -cne $producerRepo -or
+            $null -eq $pull.base.repo.id -or $pull.base.repo.id -ne $pull.head.repo.id) {
+            throw "Producer pull request #$PullRequest must be an open same-repository pull request to main."
+        }
+        if ($pull.head.sha -cnotmatch $shaPattern) {
+            throw "Producer pull request #$PullRequest did not return a valid head SHA."
+        }
+        $candidate = $pull.head.sha
     }
 
-    $pull = Invoke-ReleaseFixtureRequest -Path "$producerApi/pulls/$PullRequest"
-    if ($pull.number -ne $PullRequest -or $pull.state -cne 'open' -or $pull.base.ref -cne 'main' -or
-        $null -eq $pull.base.repo -or $null -eq $pull.head.repo -or
-        $pull.base.repo.full_name -cne $producerRepo -or $pull.head.repo.full_name -cne $producerRepo -or
-        $null -eq $pull.base.repo.id -or $pull.base.repo.id -ne $pull.head.repo.id) {
-        throw "Producer pull request #$PullRequest must be an open same-repository pull request to main."
+    Assert-ReleaseFixtureCandidateContract -Candidate $candidate
+    $candidate
+}
+
+function Assert-ReleaseFixtureCandidateContract {
+    <#
+        .SYNOPSIS
+        Check the declared inputs and outputs without running candidate code.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Candidate
+    )
+
+    $hint = 'Supply candidate_pr for an open producer pull request that supports the fixture contract.'
+    $file = Invoke-ReleaseFixtureRequest -Path "$producerApi/contents/action.yml?ref=$Candidate"
+    if ($file.type -cne 'file' -or $file.encoding -cne 'base64') {
+        throw "Expected a base64-encoded action.yml at $Candidate. $hint"
     }
-    if ($pull.head.sha -cnotmatch $shaPattern) {
-        throw "Producer pull request #$PullRequest did not return a valid head SHA."
+
+    $yaml = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($file.content))
+    $PSNativeCommandUseErrorActionPreference = $false
+    $json = $yaml | yq eval-all --input-format yaml --output-format json --no-colors '[.]' - 2>$null
+    $invalidYaml = "Expected one YAML mapping in action.yml at $Candidate. $hint"
+    if ($LASTEXITCODE -ne 0) {
+        throw $invalidYaml
     }
-    $pull.head.sha
+    $documents = ConvertFrom-Json -InputObject ($json -join "`n") -AsHashtable -NoEnumerate
+    if ($documents -isnot [array] -or $documents.Count -ne 1 -or $documents[0] -isnot [System.Collections.IDictionary]) {
+        throw $invalidYaml
+    }
+
+    $required = [ordered] @{
+        inputs  = 'Mode', 'DefaultBump', 'ReleasePlan', 'WhatIf'
+        outputs = 'Decision', 'BumpSource', 'ReleaseVersion', 'ReleasePlan'
+    }
+    $missing = foreach ($section in $required.Keys) {
+        $entries = $documents[0][$section]
+        foreach ($name in $required[$section]) {
+            if ($entries -isnot [System.Collections.IDictionary] -or $name -cnotin $entries.Keys -or
+                $entries[$name] -isnot [System.Collections.IDictionary]) {
+                "$section.$name"
+            }
+        }
+    }
+    if ($missing) {
+        throw "The action.yml at $Candidate does not declare the required fixture inputs and outputs: $($missing -join ', '). $hint"
+    }
 }
 
 function Get-ReleaseFixtureJson {
@@ -260,7 +309,7 @@ function Start-ReleaseFixtureCase {
         throw 'The fixture repository identity or default branch does not match the driver.'
     }
     foreach ($open in (Invoke-ReleaseFixtureRequest -Path "$fixtureApi/pulls?state=open" -Paged)) {
-        if ($open.head.ref -clike 'release-fixture/*') {
+        if ($open.head.ref -clike 'release-fixture/*' -and (Test-ReleaseFixturePullRequest -PullRequest $open)) {
             throw "Fixture pull request #$($open.number) is already open. Finish or close it before starting another case."
         }
     }

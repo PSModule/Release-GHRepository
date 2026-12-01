@@ -79,6 +79,21 @@ Describe 'Resolve-ReleaseFixtureCandidate' {
             base   = @{ ref = 'main'; repo = $script:producerRepo }
             head   = @{ ref = 'topic'; repo = $script:producerRepo; sha = $script:candidate }
         }
+        $action = @'
+name: Test release action
+inputs: {Mode: {}, DefaultBump: {}, ReleasePlan: {}, WhatIf: {}}
+outputs:
+  Decision: {value: release}
+  BumpSource: {value: 'release:patch'}
+  ReleaseVersion: {value: '1.0.0'}
+  ReleasePlan: {value: '{}'}
+'@
+        $script:candidateMetadataPath = "$script:producer/contents/action.yml?ref=$script:candidate"
+        $script:mainMetadataPath = "$script:producer/contents/action.yml?ref=$script:mainSha"
+        $script:metadata = @{
+            $script:candidateMetadataPath = $action
+            $script:mainMetadataPath      = $action
+        }
 
         Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
             if ($Method -and $Method -ne 'GET') {
@@ -87,17 +102,48 @@ Describe 'Resolve-ReleaseFixtureCandidate' {
             switch ($Path) {
                 "$script:producer/pulls/109" { $script:pull }
                 "$script:producer/git/ref/heads/main" { @{ object = @{ type = 'commit'; sha = $script:mainSha } } }
-                default { throw "Unexpected request: $Path" }
+                default {
+                    if (-not $script:metadata.ContainsKey($Path)) {
+                        throw "Unexpected request: $Path"
+                    }
+                    @{
+                        type     = 'file'
+                        encoding = 'base64'
+                        content  = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script:metadata[$Path]))
+                    }
+                }
             }
         }
     }
 
     It 'uses the exact producer pull request head' {
         Resolve-ReleaseFixtureCandidate -PullRequest '109' | Should -BeExactly $script:candidate
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
+            $Path -ceq $script:candidateMetadataPath
+        }
     }
 
     It 'reads the current main SHA when no pull request is supplied' {
         Resolve-ReleaseFixtureCandidate | Should -BeExactly $script:mainSha
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
+            $Path -ceq $script:mainMetadataPath
+        }
+    }
+
+    It 'requires a compatible candidate_pr if main does not support the fixture contract' {
+        $script:metadata[$script:mainMetadataPath] = 'inputs: {WhatIf: {description: Preview}}'
+        { Resolve-ReleaseFixtureCandidate } | Should -Throw '*candidate_pr*'
+    }
+
+    It 'rejects a producer pull request that does not declare the required version output' {
+        $action = $script:metadata[$script:candidateMetadataPath]
+        $script:metadata[$script:candidateMetadataPath] = $action.Replace('  ReleaseVersion:', '  LegacyVersion:')
+        { Resolve-ReleaseFixtureCandidate -PullRequest '109' } | Should -Throw '*outputs.ReleaseVersion*'
+    }
+
+    It 'rejects malformed candidate action metadata' {
+        $script:metadata[$script:candidateMetadataPath] = 'inputs: {'
+        { Resolve-ReleaseFixtureCandidate -PullRequest '109' } | Should -Throw '*action.yml*'
     }
 
     It 'rejects a fork even when the head SHA is available' {
@@ -346,12 +392,37 @@ Describe 'Start-ReleaseFixtureCase' {
     }
 
     It 'refuses to write when a fixture pull request is already open' {
-        $script:active = @(@{ number = 39; head = @{ ref = 'release-fixture/122-1' } })
+        $script:active = @(@{
+                number = 39
+                user   = $script:shelly
+                base   = @{ ref = 'main'; repo = $script:fixtureRepo }
+                head   = @{ ref = 'release-fixture/122-1'; repo = $script:fixtureRepo }
+            })
         { Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2' } |
             Should -Throw '*already open*'
         Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
             $Method -in 'POST', 'PUT'
         }
+    }
+
+    It 'ignores <Name> with the fixture branch prefix' -ForEach @(
+        @{ Name = 'a fork pull request'; Base = 'main'; Fork = $true }
+        @{ Name = 'a pull request to another branch'; Base = 'maintenance'; Fork = $false }
+    ) {
+        $headRepo = $script:fixtureRepo
+        if ($Fork) {
+            $headRepo = @{ id = 100; full_name = 'example/Release-GHRepository-Test' }
+        }
+        $script:active = @(@{
+                number = 39
+                user   = $script:shelly
+                base   = @{ ref = $Base; repo = $script:fixtureRepo }
+                head   = @{ ref = 'release-fixture/122-1'; repo = $headRepo }
+            })
+
+        $result = Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2'
+
+        $result.number | Should -Be 40
     }
 }
 

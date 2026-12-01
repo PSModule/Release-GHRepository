@@ -6,8 +6,12 @@ Maintainers can run [Fixture Test](../.github/workflows/Fixture-Test.yml) from `
 | Input | Start a case | Verify a push |
 | --- | --- | --- |
 | `scenario` | `preview` (default), `staged`, `one-step`, `configured-default`, `missing-decision`, `skip`, or `ci-failure` | Ignored |
-| `candidate_pr` | Number of an open pull request from this repository to `main`. Omit to use the current producer `main` commit. | Omit |
+| `candidate_pr` | Number of an open pull request from this repository to `main`. Omit only if producer `main` supports the fixture contract. | Omit |
 | `fixture_pr` | Omit | Number of the merged fixture pull request |
+
+The driver reads `action.yml` at the selected commit before it requests a fixture write token. The action must declare the
+`Mode`, `DefaultBump`, `ReleasePlan`, and `WhatIf` inputs and the `Decision`, `BumpSource`, `ReleaseVersion`, and `ReleasePlan`
+outputs. If producer `main` does not declare them, select a compatible pull request with `candidate_pr`.
 
 1. Start one case. The driver opens a fixture pull request and links it in the job summary. It waits up to ten minutes for the
    fixture report for the `labeled` event, or the `opened` event if the case has no label.
@@ -28,7 +32,7 @@ The driver sends only the scenario and exact candidate SHA as case data; it does
 ## Run unit tests without credentials
 
 [Fixture Driver Test](../.github/workflows/Fixture-Driver-Test.yml) runs the unit tests on pull requests. To run them locally
-from the repository root, use PowerShell 7.4 or later and Pester 5.7.1 or later:
+from the repository root, use PowerShell 7.4 or later, Pester 5.7.1 or later, and [yq v4](https://github.com/mikefarah/yq) on `PATH`:
 
 ```powershell
 Invoke-Pester -Path ./tests/ReleaseFixture.Tests.ps1
