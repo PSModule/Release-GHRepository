@@ -197,7 +197,7 @@ Describe 'Baseline-first pair in one fixture repository' {
             @{ Name = 'a tag'; Setup = { $script:repo.tags = @(@{ ref = 'refs/tags/v1.0.0' }) }; Error = '*no releases*' }
             @{
                 Name  = 'an open fixture pull request'
-                Setup = { $script:repo.open = @(@{ number = 3; head = @{ ref = 'release-fixture/1-1' } }) }
+                Setup = { $script:repo.open = @(New-TestPull -Number 3 -CaseId '1-1' -Head ('1' * 40) -Squash ('2' * 40)) }
                 Error = '*already open*'
             }
             @{ Name = 'a fixture without the legacy workflow'; Setup = { $script:repo.workflow = $false }; Error = '*HTTP 404*' }
@@ -281,7 +281,7 @@ Describe 'Baseline-first pair in one fixture repository' {
             @{ Name = 'a main that moved after the legacy squash'; Setup = { $script:repo.main = 'f' * 40 }; Error = '*legacy squash*' }
             @{
                 Name  = 'an open fixture pull request'
-                Setup = { $script:repo.open = @(@{ number = 4; head = @{ ref = 'release-fixture/2-1' } }) }
+                Setup = { $script:repo.open = @(New-TestPull -Number 4 -CaseId '2-1' -Head ('1' * 40) -Squash ('2' * 40)) }
                 Error = '*already open*'
             }
         ) {
