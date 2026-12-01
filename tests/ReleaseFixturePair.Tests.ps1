@@ -87,19 +87,17 @@ BeforeAll {
 
 Describe 'Baseline-first pair in one fixture repository' {
     BeforeEach {
-        $env:LEGACY_FIXTURE_REPOSITORY_ID = $null
-        $env:LEGACY_GH_TOKEN = $null
         $script:calls = @()
         $script:repo = @{
-            main       = $script:legacySquash
-            releases   = @(@{ tag_name = 'v0.0.1'; draft = $false; prerelease = $false })
-            tags       = @(@{ ref = 'refs/tags/v0.0.1' })
-            tagSha     = @{ 'v0.0.1' = $script:legacySquash }
-            open       = @()
-            workflow   = $true
-            repoId     = 1477027955
-            pulls      = @{ 7 = New-TestPull -Number 7 -CaseId '123-1' -Head $script:legacyHead -Squash $script:legacySquash }
-            squashes   = @{
+            main     = $script:legacySquash
+            releases = @(@{ tag_name = 'v0.0.1'; draft = $false; prerelease = $false })
+            tags     = @(@{ ref = 'refs/tags/v0.0.1' })
+            tagSha   = @{ 'v0.0.1' = $script:legacySquash }
+            open     = @()
+            workflow = $true
+            repoId   = 1477027955
+            pulls    = @{ 7 = New-TestPull -Number 7 -CaseId '123-1' -Head $script:legacyHead -Squash $script:legacySquash }
+            squashes = @{
                 $script:legacySquash    = @{
                     sha     = $script:legacySquash
                     parents = @(@{ sha = $script:mainSha })
@@ -111,13 +109,13 @@ Describe 'Baseline-first pair in one fixture repository' {
                     files   = @(@{ filename = 'tests/cases/124-1.json'; status = 'added' })
                 }
             }
-            cases      = @{
+            cases    = @{
                 $script:legacyHead      = @{ scenario = 'one-step'; candidate = $script:baseline }
                 $script:legacySquash    = @{ scenario = 'one-step'; candidate = $script:baseline }
                 $script:candidateHead   = @{ scenario = 'one-step'; candidate = $script:candidate }
                 $script:candidateSquash = @{ scenario = 'one-step'; candidate = $script:candidate }
             }
-            comments   = @{ 7 = @(New-TestReport -Fields @{}) }
+            comments = @{ 7 = @(New-TestReport -Fields @{}) }
         }
 
         Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
@@ -383,7 +381,13 @@ Describe 'Baseline-first pair in one fixture repository' {
         It 'reports a <Name> as a visible mismatch' -ForEach @(
             @{ Name = 'repeated case ID'; Case = '123-1'; Parent = ('d' * 40); Tag = 'v0.0.2'; Check = 'Case IDs differ' }
             @{ Name = 'wrong parent'; Case = '124-1'; Parent = ('f' * 40); Tag = 'v0.0.2'; Check = 'Candidate squash parent is the legacy squash' }
-            @{ Name = 'wrong increment'; Case = '124-1'; Parent = ('d' * 40); Tag = 'v0.1.0'; Check = 'Candidate tag is the legacy tag plus one patch' }
+            @{
+                Name   = 'wrong increment'
+                Case   = '124-1'
+                Parent = ('d' * 40)
+                Tag    = 'v0.1.0'
+                Check  = 'Candidate tag is the legacy tag plus one patch'
+            }
         ) {
             $other = & $script:evidence $Case $Parent $script:candidateSquash $Tag
             $result = Compare-ReleaseFixturePair -Legacy $script:legacyEvidence -Candidate $other

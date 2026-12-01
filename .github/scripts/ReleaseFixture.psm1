@@ -388,7 +388,7 @@ function Assert-ReleaseFixtureEmptyInventory {
 function Assert-ReleaseFixtureStableRelease {
     <#
         .SYNOPSIS
-        Check that the release and tag inventory is exactly the reported tag plus any other expected tags, and that the reported tag points to the exact squash commit.
+        Check that the inventory is exactly the reported tag plus any other expected tags, and that the reported tag points to the exact squash.
     #>
     [OutputType([hashtable])]
     [CmdletBinding()]

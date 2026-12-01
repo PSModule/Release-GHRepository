@@ -93,11 +93,12 @@ switch ($Mode) {
         if (-not $PSCmdlet.ShouldProcess("Paired candidate case for legacy pull request #$LegacyPullRequest", 'Start')) {
             return
         }
-        $case = Start-ReleaseFixturePairCandidate -LegacyPullRequest $LegacyPullRequest -Candidate $Candidate -Confirm:$false
+        $caseId = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+        $case = Start-ReleaseFixturePairCandidate -LegacyPullRequest $LegacyPullRequest -Candidate $Candidate -CaseId $caseId -Confirm:$false
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @(
             "Candidate fixture pull request: [#$($case.number)]($($case.url))"
             ''
-            "Case: $($case.caseId) (same as legacy pull request #$LegacyPullRequest) | Action pin: $($case.candidate) | Head: $($case.head)"
+            "Case: $($case.caseId) (after legacy pull request #$LegacyPullRequest) | Action pin: $($case.candidate) | Head: $($case.head)"
             ''
         )
         Write-Information -MessageData "Opened $($case.url)" -InformationAction Continue
@@ -120,11 +121,11 @@ switch ($Mode) {
             $lines += "| $($cells -join ' | ') |"
         }
         $lines += ''
-        $lines += '| Check | Legacy | Candidate | Result |'
+        $lines += '| Check | Value | Reference | Result |'
         $lines += '| --- | --- | --- | --- |'
         foreach ($row in $pair.comparison.rows) {
             $result = $row.match ? 'match' : 'MISMATCH'
-            $lines += "| $($row.check) | $($row.legacy) | $($row.candidate) | $result |"
+            $lines += "| $($row.check) | $($row.value) | $($row.reference) | $result |"
         }
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value ($lines + '')
         if (-not $pair.comparison.match) {
