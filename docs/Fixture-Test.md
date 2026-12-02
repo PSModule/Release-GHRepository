@@ -57,8 +57,40 @@ Minimum setup:
 - Do not update the fixture case branches.
 - Do not run ordinary fixture cases or merge unrelated pull requests in the fixture until the pair finishes.
 
+### Run the whole pair automatically (`run-pair`, default)
+
+`run-pair` does the full comparison in one job. No person approves or merges a fixture pull request. The job uses the fixture-only
+Shelly token. Candidate code never receives this token, and the App never approves its own pull request.
+
+For each lane, the driver does these steps:
+
+1. It opens the fixture pull request for the exact case. For the candidate lane, the producer SHA comes from the explicit
+   `candidate_pr` number (an open pull request from this repository).
+2. It waits up to the timeout for the `Select the case and record the inventory` and `Test the exact commit` checks on the
+   exact head. The checks must belong to the Actions app and must succeed.
+3. It squash merges with the merge API bound to the exact head SHA. GitHub rejects the call if the head changed.
+4. It verifies the squash (one parent, one added case file) and the bot report, oracle, and inventory.
+
+The job fails visibly if the pull request, case, head, or scope is not the expected one, or if a check is stale, failed, cancelled,
+timed out, or missing. A failed job leaves the fixture pull request open for inspection. The pinned `v2.0.3` SHA is not changed.
+
+To resume the already-open legacy fixture pull request, set `legacy_pr` and `legacy_head` together. For fixture pull request 6, use
+`legacy_pr=6` and `legacy_head=0fa1d098056ee2988386d18f4e5e740da98c4139`. The driver then checks that the pull request is open, is
+by Shelly, has this head, and sits on the current fixture `main` (`d1a37576ffdb4be89cc183df6a5700d3e2769d9c`). It also checks that
+the head adds only its case file with the `v2.0.3` pin and the `release:patch` label, that the inventory is empty, and that no other
+fixture pull request is open. The resume does not change the pull request until all checks pass.
+
+One-time prerequisites (an organization owner must do these; no workflow can):
+
+- Replace the inherited GitHub Flow ruleset (ID `19735208`) for `Release-GHRepository-Test` only. Use equivalent protection with the
+  Shelly App (App ID `4528702`) as a bypass actor for pull requests only.
+- Give the Shelly App the `Checks: read` permission. The job requests `permission-checks: read`.
+
+Step-by-step modes remain available when the steps below are selected.
+
 | Step | Inputs | Result |
 | --- | --- | --- |
+| `run-pair` | `candidate_pr`; optional `legacy_pr` and `legacy_head` | Runs both lanes, merges, verifies, and compares. |
 | `start-legacy` | None | Opens the legacy pull request and adds `release:patch`. |
 | `start-candidate` | `candidate_pr` (open producer pull request), `legacy_pr` | Checks the legacy evidence, then opens the candidate pull request on the legacy squash. |
 | `compare` | `legacy_pr`, `candidate_fixture_pr` | Verifies both cases and compares them. |
@@ -96,7 +128,7 @@ with that inventory.
 from the repository root, use PowerShell 7.4 or later, Pester 5.7.1 or later, and [yq v4](https://github.com/mikefarah/yq) on `PATH`:
 
 ```powershell
-Invoke-Pester -Path ./tests/ReleaseFixture.Tests.ps1, ./tests/ReleaseFixturePair.Tests.ps1
+Invoke-Pester -Path ./tests/ReleaseFixture.Tests.ps1, ./tests/ReleaseFixturePair.Tests.ps1, ./tests/ReleaseFixtureMerge.Tests.ps1
 ```
 
 These tests substitute the driver's REST boundary. They do not use credentials or exercise the live fixture workflows.

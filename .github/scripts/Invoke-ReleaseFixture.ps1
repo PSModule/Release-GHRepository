@@ -14,7 +14,7 @@
 param(
     # Resolve a producer SHA, start a fixture case, verify a merged fixture case, or run a baseline-first pair step.
     [Parameter(Mandatory)]
-    [ValidateSet('Resolve', 'Start', 'Verify', 'StartLegacy', 'StartPairCandidate', 'ComparePair')]
+    [ValidateSet('Resolve', 'Start', 'Verify', 'StartLegacy', 'StartPairCandidate', 'ComparePair', 'RunPair')]
     [string] $Mode,
 
     # Producer pull request number in Resolve mode or fixture pull request number in Verify mode.
@@ -32,9 +32,14 @@ param(
     [Parameter()]
     [string] $Scenario,
 
-    # Resolved producer SHA in Start mode.
+    # Resolved producer SHA in Start, StartPairCandidate, and RunPair modes.
     [Parameter()]
-    [string] $Candidate
+    [string] $Candidate,
+
+    # Exact head SHA of the open legacy fixture pull request to resume in RunPair mode.
+    [Parameter()]
+    [AllowEmptyString()]
+    [string] $LegacyHead
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,6 +49,44 @@ if ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REPOSITORY -
     throw 'Run this driver only from a manual dispatch on PSModule/Release-GHRepository main.'
 }
 Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'ReleaseFixture.psm1')
+
+function Write-ReleaseFixturePairSummary {
+    <#
+        .SYNOPSIS
+        Write the pair evidence and comparison to the job summary. Fail after writing it if any comparison does not match.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Pair
+    )
+
+    $lines = @(
+        'Baseline-first pair comparison'
+        ''
+        '| Lane | Pull request | Action pin | Squash | Parent | Tag | Run |'
+        '| --- | --- | --- | --- | --- | --- | --- |'
+    )
+    foreach ($lane in 'legacy', 'candidate') {
+        $item = $Pair[$lane]
+        $caseLink = "[#$($item.case.number)]($($item.case.url))"
+        $runLink = "[$($item.report.run)]($($item.report.run))"
+        $cells = @($lane, $caseLink, $item.case.candidate, $item.case.source, $item.case.parent, $item.release.tag, $runLink)
+        $lines += "| $($cells -join ' | ') |"
+    }
+    $lines += ''
+    $lines += '| Check | Value | Reference | Result |'
+    $lines += '| --- | --- | --- | --- |'
+    foreach ($row in $Pair.comparison.rows) {
+        $result = $row.match ? 'match' : 'MISMATCH'
+        $lines += "| $($row.check) | $($row.value) | $($row.reference) | $result |"
+    }
+    Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value ($lines + '')
+    if (-not $Pair.comparison.match) {
+        throw 'The legacy and candidate evidence do not match. See the job summary for every compared value.'
+    }
+    Write-Information -MessageData 'The legacy and candidate evidence match.' -InformationAction Continue
+}
 
 switch ($Mode) {
     'Resolve' {
@@ -107,33 +150,34 @@ switch ($Mode) {
         Add-ReleaseFixtureLabel -Case $case -Confirm:$false
         $runType = 'Open pull request'
     }
+    'RunPair' {
+        if (-not $PSCmdlet.ShouldProcess("Baseline-first pair for candidate $Candidate", 'Run')) {
+            return
+        }
+        # Two case IDs per attempt, so the legacy and candidate IDs never collide, even across attempts.
+        $attempt = [int] $env:GITHUB_RUN_ATTEMPT
+        $legacyCaseId = "$env:GITHUB_RUN_ID-$(2 * $attempt - 1)"
+        $candidateCaseId = "$env:GITHUB_RUN_ID-$(2 * $attempt)"
+        $progress = {
+            param($Line)
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @("- $Line")
+            Write-Information -MessageData $Line -InformationAction Continue
+        }
+        $parameters = @{
+            Candidate         = $Candidate
+            LegacyCaseId      = $legacyCaseId
+            CandidateCaseId   = $candidateCaseId
+            LegacyPullRequest = $LegacyPullRequest
+            LegacyHead        = $LegacyHead
+            Progress          = $progress
+        }
+        $pair = Invoke-ReleaseFixturePair @parameters -Confirm:$false
+        Write-ReleaseFixturePairSummary -Pair $pair
+        return
+    }
     'ComparePair' {
         $pair = Get-ReleaseFixturePairEvidence -LegacyPullRequest $LegacyPullRequest -CandidatePullRequest $PullRequest
-        $lines = @(
-            'Baseline-first pair comparison'
-            ''
-            '| Lane | Pull request | Action pin | Squash | Parent | Tag | Run |'
-            '| --- | --- | --- | --- | --- | --- | --- |'
-        )
-        foreach ($lane in 'legacy', 'candidate') {
-            $item = $pair[$lane]
-            $caseLink = "[#$($item.case.number)]($($item.case.url))"
-            $runLink = "[$($item.report.run)]($($item.report.run))"
-            $cells = @($lane, $caseLink, $item.case.candidate, $item.case.source, $item.case.parent, $item.release.tag, $runLink)
-            $lines += "| $($cells -join ' | ') |"
-        }
-        $lines += ''
-        $lines += '| Check | Value | Reference | Result |'
-        $lines += '| --- | --- | --- | --- |'
-        foreach ($row in $pair.comparison.rows) {
-            $result = $row.match ? 'match' : 'MISMATCH'
-            $lines += "| $($row.check) | $($row.value) | $($row.reference) | $result |"
-        }
-        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value ($lines + '')
-        if (-not $pair.comparison.match) {
-            throw 'The legacy and candidate evidence do not match. See the job summary for every compared value.'
-        }
-        Write-Information -MessageData 'The legacy and candidate evidence match.' -InformationAction Continue
+        Write-ReleaseFixturePairSummary -Pair $pair
         return
     }
     'Verify' {
