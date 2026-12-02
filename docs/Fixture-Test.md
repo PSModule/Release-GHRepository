@@ -9,6 +9,27 @@ Rollout order:
 2. Land the harness independently, before #109.
 3. Adapt the fixture matrix, and test the exact #109 candidate. Do not weaken the legacy assertions.
 
+## Trusted fixture seed
+
+This repository owns the trusted fixture files in `fixtures/release-fixture/seed`. They are the workflows, the scenario
+contract, and the runner, oracle, and baseline scripts with their tests. The seed is the exact content of fixture `main` at
+`d1a37576ffdb4be89cc183df6a5700d3e2769d9c`. Runtime case data (`tests/cases/`) and other files, such as the README, are not
+part of the seed.
+
+Before it writes a case, the driver reads the file list of fixture `main` and compares each trusted file (`.github/workflows/`,
+`tests/`, and `tests-baseline/`, except `tests/cases/`) with the seed by git blob SHA. A missing, changed, or extra file fails the
+run before any write. The check uses the seed in the producer commit that runs the workflow. The preflight reads and does not
+repair the fixture. To change a trusted fixture file, change the seed in a producer pull request, and then update the fixture
+`main` to match it. The resume of an open case does not call this check. The resume already requires fixture `main` to be the
+exact commit that it expects.
+
+The seed files keep their exact bytes (`-text` in `.gitattributes`). Do not reformat them.
+
+Maintenance check: `Assert-ReleaseFixtureSeed -Main <fixture main SHA>` with a read token prints nothing when the files match.
+
+The `Run`, `RunPair`, and `RunLegacy` modes need this authorization first. See the [acceptance specification](Fixture-Acceptance-Spec.md)
+for the difference between seed ownership, the one-time authorization, and the missing automatic matrix.
+
 Maintainers can run [Fixture Test](../.github/workflows/Fixture-Test.yml) from `main` in this repository after the
 [fixture repository](https://github.com/PSModule/Release-GHRepository-Test) has the schema-2 contract and workflows.
 

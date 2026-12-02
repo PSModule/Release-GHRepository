@@ -29,8 +29,18 @@ action for each run.
 8. **Producer-owned fixtures.** This repository owns the versioned fixture seeds, scenario definitions, and expected
    results. Tests use an exact trusted revision of them.
 
-## Open design choice
+## Design decision
 
-The test repository can be created fresh for each run (for example, from a template), or it can be a static repository that
-the harness resets and checks before each run. Several fixtures or several repositories are also possible. Repository
-lifecycle is a design choice. It is not a requirement. Any design must meet requirements 1 to 8.
+The lifecycle is a static test repository, `PSModule/Release-GHRepository-Test`, with the fixed repository ID. The harness
+checks the repository and its trusted files before it writes. A fresh or template repository, several fixtures, or several
+repositories remain possible later. Any design must meet requirements 1 to 8.
+
+## Status of the static design
+
+These three items are different. Do not treat one as proof of another.
+
+| Item | Meaning | Status |
+| --- | --- | --- |
+| Seed ownership | This repository holds the versioned trusted fixture files in `fixtures/release-fixture/seed`. The write path fails if fixture `main` differs from them. | Implemented as a preflight. It checks the seed. It does not copy the seed to the fixture. |
+| One-time authorization | An organization owner must replace the inherited ruleset for the fixture only, so the Shelly App can merge fixture pull requests without a person. | Not done. No workflow can do it. |
+| Automatic repeatable matrix | One producer commit runs the whole case matrix, in order, with cleanup between cases. | Missing. Today a maintainer dispatches one scenario. |
