@@ -11,6 +11,9 @@ $fixtureId = 1477027955
 $fixtureUrl = "https://github.com/$fixtureRepo"
 $legacyBaseline = '750abed0ecab02394554b610dc3aa191e75e3248'
 $legacyWorkflowPath = '.github/workflows/Legacy-Release-Test.yml'
+# The producer repository owns the trusted fixture files. Fixture main must match this seed before the driver writes a case.
+$seedRoot = Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath '..', 'fixtures', 'release-fixture', 'seed'
+$trustedPathPattern = '\A(?:\.github/workflows/|tests/|tests-baseline/)'
 $shaPattern = '\A[0-9a-f]{40}\z'
 # The fixture's pull request workflows run as GitHub Actions. Each check name below must succeed once per pull request event.
 $actionsAppId = 15368
@@ -461,6 +464,77 @@ function Assert-ReleaseFixtureStableRelease {
     @{ tag = $Tag; target = $target }
 }
 
+function Get-ReleaseFixtureSeed {
+    <#
+        .SYNOPSIS
+        Read the versioned seed of the trusted fixture files. Return each path with its git blob SHA.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param()
+
+    if (-not (Test-Path -Path $seedRoot -PathType Container)) {
+        throw "The fixture seed directory is missing: $seedRoot"
+    }
+    $seed = @{}
+    foreach ($file in Get-ChildItem -Path $seedRoot -Recurse -File) {
+        $bytes = [IO.File]::ReadAllBytes($file.FullName)
+        $prefix = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0")
+        $hash = [Security.Cryptography.SHA1]::HashData([byte[]] ($prefix + $bytes))
+        $seed[[IO.Path]::GetRelativePath($seedRoot, $file.FullName).Replace('\', '/')] = [Convert]::ToHexString($hash).ToLowerInvariant()
+    }
+    if ($seed.Count -eq 0) {
+        throw "The fixture seed has no files: $seedRoot"
+    }
+    $seed
+}
+
+function Assert-ReleaseFixtureSeed {
+    <#
+        .SYNOPSIS
+        Fail unless the trusted files of fixture main match the versioned seed in this repository. Runtime case data is ignored.
+
+        .EXAMPLE
+        Assert-ReleaseFixtureSeed -Main ('a' * 40)
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[0-9a-f]{40}\z')]
+        [string] $Main,
+
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate'
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    $seed = Get-ReleaseFixtureSeed
+    $tree = Invoke-ReleaseFixtureRequest -Path "$($laneInfo.Api)/git/trees/${Main}?recursive=1" -TokenVariable $laneInfo.TokenVariable
+    if ($tree['truncated'] -ne $false) {
+        throw "The file list of fixture main at $Main is incomplete, so the trusted files cannot be checked."
+    }
+    $actual = @{}
+    foreach ($entry in $tree['tree']) {
+        if ($entry['type'] -cne 'blob' -or $entry['path'] -cnotmatch $trustedPathPattern -or $entry['path'] -clike 'tests/cases/*') {
+            continue
+        }
+        $actual[$entry['path']] = $entry
+    }
+    $missing = @($seed.Keys | Where-Object { -not $actual.ContainsKey($_) } | Sort-Object)
+    $unexpected = @($actual.Keys | Where-Object { -not $seed.ContainsKey($_) } | Sort-Object)
+    $drifted = @($seed.Keys | Where-Object {
+            $actual.ContainsKey($_) -and ($actual[$_]['sha'] -cne $seed[$_] -or $actual[$_]['mode'] -cne '100644')
+        } | Sort-Object)
+    if ($missing.Count -or $unexpected.Count -or $drifted.Count) {
+        $problems = @()
+        if ($missing.Count) { $problems += "missing: $($missing -join ', ')" }
+        if ($drifted.Count) { $problems += "drifted: $($drifted -join ', ')" }
+        if ($unexpected.Count) { $problems += "unexpected: $($unexpected -join ', ')" }
+        throw "The trusted files of fixture main at $Main do not match the versioned seed ($($problems -join '; '))."
+    }
+}
+
 function Start-ReleaseFixtureCase {
     <#
         .SYNOPSIS
@@ -525,6 +599,7 @@ function Start-ReleaseFixtureCase {
     if ($ExpectedMain -cne '' -and $main -cne $ExpectedMain) {
         throw "Fixture main at $main must be the expected commit $ExpectedMain."
     }
+    Assert-ReleaseFixtureSeed -Main $main -Lane $Lane
     foreach ($requiredFile in $RequiredPath) {
         $null = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/contents/${requiredFile}?ref=$main" -TokenVariable $token
     }
@@ -1582,6 +1657,7 @@ Export-ModuleMember -Function @(
     'Compare-ReleaseFixturePair'
     'Resolve-ReleaseFixtureCandidate'
     'Start-ReleaseFixtureCase'
+    'Assert-ReleaseFixtureSeed'
     'Add-ReleaseFixtureLabel'
     'Get-MergedReleaseFixtureCase'
     'Find-ReleaseFixtureReport'

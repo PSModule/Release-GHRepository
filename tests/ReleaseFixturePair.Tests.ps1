@@ -2,6 +2,7 @@
 
 BeforeAll {
     Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath '.github', 'scripts', 'ReleaseFixture.psm1')
+    . (Join-Path -Path $PSScriptRoot -ChildPath 'Get-TestSeedTree.ps1')
 
     $script:baseline = '750abed0ecab02394554b610dc3aa191e75e3248'
     $script:candidate = 'a' * 40
@@ -131,6 +132,7 @@ Describe 'Baseline-first pair in one fixture repository' {
                 '\AGET \z' { return @{ id = $state.repoId; full_name = 'PSModule/Release-GHRepository-Test'; default_branch = 'main' } }
                 '\AGET /pulls\?state=open\z' { return $state.open }
                 '\AGET /git/ref/heads/main\z' { return @{ object = @{ type = 'commit'; sha = $state.main } } }
+                '\AGET /git/trees/[0-9a-f]{40}\?recursive=1\z' { return Get-TestSeedTree }
                 '\AGET /releases\z' { return $state.releases }
                 '\AGET /git/matching-refs/tags\z' { return $state.tags }
                 '\AGET /git/ref/tags/(?<tag>.+)\z' { return @{ object = @{ type = 'commit'; sha = $state.tagSha[$Matches.tag] } } }

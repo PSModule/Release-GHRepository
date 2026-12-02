@@ -2,6 +2,7 @@
 
 BeforeAll {
     Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath '.github', 'scripts', 'ReleaseFixture.psm1')
+    . (Join-Path -Path $PSScriptRoot -ChildPath 'Get-TestSeedTree.ps1')
 
     $script:candidate = 'a' * 40
     $script:headSha = 'b' * 40
@@ -303,11 +304,13 @@ Describe 'Start-ReleaseFixtureCase' {
         $script:prBody = $null
         $script:caseWrite = $null
         $script:contractAtMain = $false
+        $script:fixtureTree = Get-TestSeedTree
 
         Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
             $effectiveMethod = $Method ?? 'GET'
             switch ("$effectiveMethod $Path") {
                 "GET $script:fixture" { $script:fixtureRepo + @{ default_branch = 'main' } }
+                "GET $script:fixture/git/trees/${script:mainSha}?recursive=1" { $script:fixtureTree }
                 "GET $script:fixture/pulls?state=open" { $script:active }
                 "GET $script:fixture/git/ref/heads/main" { @{ object = @{ type = 'commit'; sha = $script:mainSha } } }
                 "GET $script:fixture/contents/tests/FixtureContract.json?ref=$script:mainSha" {
@@ -351,6 +354,36 @@ Describe 'Start-ReleaseFixtureCase' {
                 default { throw "Unexpected request: $Method $Path" }
             }
         }
+    }
+
+    It 'refuses to write when the trusted fixture files drifted from the seed' {
+        $script:fixtureTree.tree[0].sha = 'e' * 40
+        { Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2' } |
+            Should -Throw '*drifted*'
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Method -in 'POST', 'PUT'
+        }
+    }
+
+    It 'refuses to write when a trusted fixture file is missing' {
+        $script:fixtureTree.tree = @($script:fixtureTree.tree | Select-Object -Skip 1)
+        { Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2' } |
+            Should -Throw '*missing*'
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Method -in 'POST', 'PUT'
+        }
+    }
+
+    It 'refuses to write when a seed file was added to the fixture' {
+        $script:fixtureTree.tree += @{ type = 'blob'; mode = '100644'; path = 'tests/Extra.ps1'; sha = 'e' * 40 }
+        { Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2' } |
+            Should -Throw '*unexpected*'
+    }
+
+    It 'ignores runtime case data and files outside the trusted tree' {
+        $script:fixtureTree.tree += @{ type = 'blob'; mode = '100644'; path = 'tests/cases/122-1.json'; sha = 'e' * 40 }
+        $script:fixtureTree.tree += @{ type = 'blob'; mode = '100644'; path = 'README.md'; sha = 'e' * 40 }
+        (Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2').number | Should -Be 40
     }
 
     It 'uses initial with no published stable release and adds only the candidate case' {
