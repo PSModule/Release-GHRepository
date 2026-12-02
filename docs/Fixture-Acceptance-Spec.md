@@ -1,0 +1,30 @@
+# Fixture test acceptance specification
+
+Status: intent record. This document states the goal. It does not claim that the current workflows meet it.
+For the current implementation, see [Fixture-Test.md](Fixture-Test.md).
+
+## Intent
+
+A contribution to this repository must prove that the action works. The proof comes from real runs against a real test
+repository. It must not use mocks. One commit on a pull request must be enough to start it. No person takes any
+action for each run.
+
+## Requirements
+
+1. **Automatic start.** A pull request commit starts the verification. The exact producer commit SHA is the code under test.
+2. **Isolation and initial state.** The tests run in a test repository that is separate from production. Before each run,
+   the harness checks that this repository is in the expected clean state, and it fails if it is not.
+3. **Case matrix.** A fixed, deterministic set of scenarios runs. Each scenario uses real GitHub pull request events, real
+   default-branch events, and real releases and tags.
+4. **Evidence.** Each case produces its own outcome evidence. A source other than the candidate code checks that evidence.
+   The evidence is bound to the producer SHA, the case, and the pull request head.
+5. **No per-run approval.** No person approves or merges a test repository pull request for a run.
+6. **Secret and write boundaries.** Candidate jobs receive no provisioning secrets. They cannot write to production.
+   Only the trusted harness can write to the test repository.
+7. **Visible failure.** Stale, missing, failed, or timed-out evidence fails the run.
+
+## Open design choice
+
+The test repository can be created fresh for each run (for example, from a template), or it can be a static repository that
+the harness resets and checks before each run. This is a design choice. It is not a requirement. Either design must meet
+requirements 1 to 7.

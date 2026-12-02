@@ -1,5 +1,8 @@
 # Test a release candidate in the fixture repository
 
+The goal of this harness is in the [fixture acceptance specification](Fixture-Acceptance-Spec.md). This guide describes the
+current implementation, which does not yet meet that specification.
+
 Maintainers can run [Fixture Test](../.github/workflows/Fixture-Test.yml) from `main` in this repository after the
 [fixture repository](https://github.com/PSModule/Release-GHRepository-Test) has the schema-2 contract and workflows.
 
