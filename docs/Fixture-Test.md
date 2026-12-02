@@ -31,26 +31,30 @@ The driver sends only the scenario and exact candidate SHA as case data; it does
 
 ## Compare against the published baseline
 
-[Fixture Pair Test](../.github/workflows/Fixture-Pair-Test.yml) runs two cases in the one fixture repository,
-[`Release-GHRepository-Test`](https://github.com/PSModule/Release-GHRepository-Test). The first case is one explicit patch, one-step
-case that the published `v2.0.3` action (`750abed0ecab02394554b610dc3aa191e75e3248`) publishes through the fixture's legacy workflow.
-The second case is the same scenario with an exact producer pull request SHA. The fixture routes a case file by its action SHA: the
-`v2.0.3` SHA runs only in `Legacy-Release-Test.yml`, and every other SHA runs only in the candidate workflow.
+After the workflow lands on `main`, open [Fixture Pair Test](https://github.com/PSModule/Release-GHRepository/actions/workflows/Fixture-Pair-Test.yml)
+in the producer repository, `PSModule/Release-GHRepository`. Select **Run workflow** and branch `main` for each step. You need write
+access to the producer repository to start a run. Do not dispatch from the fixture repository or from a pull request branch.
+
+The workflow runs two cases in [`Release-GHRepository-Test`](https://github.com/PSModule/Release-GHRepository-Test).
+The first case uses the published `v2.0.3` action (`750abed0ecab02394554b610dc3aa191e75e3248`) for a `one-step` release with `release:patch`.
+The second case uses the same scenario and label with an exact producer pull request SHA. The fixture routes a case file by its action SHA.
+The `v2.0.3` SHA runs only in `Legacy-Release-Test.yml`. Other SHAs run only in the candidate workflow.
 
 The cases are sequential, and their case IDs differ. The legacy case file stays on fixture `main`, so the candidate case starts from the
 legacy squash commit. Each release is checked relative to its own starting version, not against the other tag: the legacy release on an
 empty fixture must be `v0.0.1`, and the candidate release must be that tag plus one patch (`v0.0.2`).
 
-The driver has no second repository, repository ID, or token. This setup supports one comparison that starts from empty inventory.
-A different starting inventory needs a code change.
+This setup supports one comparison that starts with an empty inventory. The workflow and driver accept only this fixture repository.
+A different fixture repository needs code and configuration changes.
 
 Minimum setup:
 
 - Fixture `main` includes `.github/workflows/Legacy-Release-Test.yml` and the schema-2 `tests/FixtureContract.json`.
 - The fixture has no releases, no tags, and no open fixture pull request.
-- The Shelly app can access only the fixture repository with the contents and pull requests permissions that the steps request.
+- The Shelly app is installed on the fixture repository. The producer workflow has access to `SHELLY_CLIENT_ID` and `SHELLY_PRIVATE_KEY`.
 - The `release:patch` label exists in the fixture.
 - Fixture pull requests use the normal independent review and squash merge.
+- Do not update the fixture case branches.
 - Do not run ordinary fixture cases or merge unrelated pull requests in the fixture until the pair finishes.
 
 | Step | Inputs | Result |
@@ -59,13 +63,16 @@ Minimum setup:
 | `start-candidate` | `candidate_pr` (open producer pull request), `legacy_pr` | Checks the legacy evidence, then opens the candidate pull request on the legacy squash. |
 | `compare` | `legacy_pr`, `candidate_fixture_pr` | Verifies both cases and compares them. |
 
-1. Run `start-legacy`. Approve and squash merge the legacy pull request through the normal process. The driver does not do this.
-2. Wait for the legacy bot report for the closed pull request. Run `start-candidate` with the producer pull request and the merged
-   legacy pull request. The driver checks the legacy report (event, activity, head, squash, pinned action SHA, successful oracle,
-   run URL in the fixture, and tag `v0.0.1`). It requires exactly one release and one tag, the tag at the legacy squash, and
-   `main` still at the legacy squash. It resolves the producer pull request to its exact SHA through the API and does not
-   check out or run it. The candidate case does not start before this evidence passes.
-3. Approve and squash merge the candidate pull request. Run `compare` with both pull request numbers.
+1. Run `start-legacy` without any pull request numbers. Find the legacy fixture pull request in the job summary.
+   Use normal independent review and squash merge for that pull request. The driver does not approve or merge it.
+2. Wait for a successful legacy bot report on the merged fixture pull request. Run `start-candidate` with `candidate_pr` and `legacy_pr`.
+   Keep the producer pull request open. The driver checks the report, including the exact action pin, head, squash, run URL, and tag `v0.0.1`.
+   The legacy squash parent must match the original case base. Fixture `main` must still be the legacy squash.
+   The only release and tag must be `v0.0.1` at that squash. The driver opens the candidate case only after these checks pass.
+   It reads the exact producer pull request SHA through the API. It does not check out or run that code.
+3. Wait for a successful `start-candidate` run. Find the candidate fixture pull request in the job summary.
+   Use normal independent review and squash merge for that pull request.
+4. Run `compare` with `legacy_pr` and `candidate_fixture_pr`. Check the job summary for the result.
 
 The job summary lists the action SHAs, pull requests, run URLs, squash commits, parents, and tags. It shows every comparison,
 including a mismatch in the case IDs, the candidate squash parent, a tag, or a release target. A mismatch fails the job after the
@@ -77,8 +84,8 @@ read access only. The workflow shares the concurrency group of Fixture Test, so 
 
 Limits of this first case: it covers only the `one-step` scenario with `release:patch`. The legacy workflow reports after the squash
 merge and does not report at pull request open. The driver finds each report only by the exact schema 2 fields. It does not prove that
-the legacy workflow is correct. After the pair finishes, the fixture holds two releases, so a new pair needs new fixture repositories or
-a code change.
+the legacy workflow is correct. After the pair finishes, keep both fixture releases as evidence. This workflow cannot start another pair
+with that inventory.
 
 ## Run unit tests without credentials
 
