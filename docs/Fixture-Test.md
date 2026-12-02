@@ -3,6 +3,12 @@
 The goal of this harness is in the [fixture acceptance specification](Fixture-Acceptance-Spec.md). This guide describes the
 current implementation, which does not yet meet that specification.
 
+Rollout order:
+
+1. Prove the current published action against real GitHub fixtures.
+2. Land the harness independently, before #109.
+3. Adapt the fixture matrix, and test the exact #109 candidate. Do not weaken the legacy assertions.
+
 Maintainers can run [Fixture Test](../.github/workflows/Fixture-Test.yml) from `main` in this repository after the
 [fixture repository](https://github.com/PSModule/Release-GHRepository-Test) has the schema-2 contract and workflows.
 

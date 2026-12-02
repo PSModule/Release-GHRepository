@@ -26,9 +26,11 @@ action for each run.
    production. A candidate job may publish releases and tags only in its own isolated fixture, with a least-privilege token
    scoped to that fixture.
 7. **Visible failure.** Stale, missing, failed, or timed-out evidence fails the run.
+8. **Producer-owned fixtures.** This repository owns the versioned fixture seeds, scenario definitions, and expected
+   results. Tests use an exact trusted revision of them.
 
 ## Open design choice
 
 The test repository can be created fresh for each run (for example, from a template), or it can be a static repository that
-the harness resets and checks before each run. This is a design choice. It is not a requirement. Either design must meet
-requirements 1 to 7.
+the harness resets and checks before each run. Several fixtures or several repositories are also possible. Repository
+lifecycle is a design choice. It is not a requirement. Any design must meet requirements 1 to 8.
