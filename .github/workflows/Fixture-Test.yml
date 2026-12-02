@@ -1,0 +1,132 @@
+name: Fixture Test
+
+on:
+  workflow_dispatch:
+    # checkov:skip=CKV_GHA_7:Validated inputs select a fixture case. This workflow does not build or publish a producer artifact.
+    inputs:
+      scenario:
+        description: Scenario for a new fixture pull request (ignored for verification)
+        type: choice
+        default: preview
+        options:
+          - preview
+          - staged
+          - one-step
+          - configured-default
+          - missing-decision
+          - skip
+          - ci-failure
+      candidate_pr:
+        description: Open producer pull request number. Omit only if producer main supports the fixture contract.
+        type: string
+      fixture_pr:
+        description: Merged fixture pull request number (verifies the push instead of starting a case)
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  Start:
+    name: Open and verify a fixture pull request
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'PSModule/Release-GHRepository' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.fixture_pr == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Confirm the exact repository and ref
+        run: |
+          if ($env:GITHUB_REPOSITORY -cne 'PSModule/Release-GHRepository' -or $env:GITHUB_REF -cne 'refs/heads/main') {
+              throw 'This workflow can run only on PSModule/Release-GHRepository main.'
+          }
+
+      - name: Check out the trusted workflow commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Resolve the candidate SHA and check the fixture contract
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_PR: ${{ inputs.candidate_pr }}
+        run: ./.github/scripts/Invoke-ReleaseFixture.ps1 -Mode Resolve -PullRequest $env:CANDIDATE_PR
+
+      - name: Mint a fixture write token
+        id: fixture-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SHELLY_CLIENT_ID }}
+          private-key: ${{ secrets.SHELLY_PRIVATE_KEY }}
+          owner: PSModule
+          repositories: Release-GHRepository-Test
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Start the case and verify the pull request report
+        env:
+          GH_TOKEN: ${{ steps.fixture-token.outputs.token }}
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
+          SCENARIO: ${{ inputs.scenario }}
+        run: ./.github/scripts/Invoke-ReleaseFixture.ps1 -Mode Start -Scenario $env:SCENARIO -Candidate $env:CANDIDATE_SHA
+
+  Verify:
+    name: Verify the fixture push report
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'PSModule/Release-GHRepository' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.fixture_pr != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Confirm the exact repository, ref, and continuation input
+        env:
+          CANDIDATE_PR: ${{ inputs.candidate_pr }}
+          FIXTURE_PR: ${{ inputs.fixture_pr }}
+        run: |
+          if ($env:GITHUB_REPOSITORY -cne 'PSModule/Release-GHRepository' -or $env:GITHUB_REF -cne 'refs/heads/main') {
+              throw 'This workflow can run only on PSModule/Release-GHRepository main.'
+          }
+          if ($env:FIXTURE_PR -cnotmatch '\A[1-9][0-9]*\z' -or $env:CANDIDATE_PR) {
+              throw 'Supply only the fixture pull request number to verify a push.'
+          }
+
+      - name: Check out the trusted workflow commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Mint a fixture read token
+        id: fixture-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SHELLY_CLIENT_ID }}
+          private-key: ${{ secrets.SHELLY_PRIVATE_KEY }}
+          owner: PSModule
+          repositories: Release-GHRepository-Test
+          permission-contents: read
+          permission-pull-requests: read
+
+      - name: Verify the push report for the squash commit
+        env:
+          GH_TOKEN: ${{ steps.fixture-token.outputs.token }}
+          FIXTURE_PR: ${{ inputs.fixture_pr }}
+        run: ./.github/scripts/Invoke-ReleaseFixture.ps1 -Mode Verify -PullRequest $env:FIXTURE_PR

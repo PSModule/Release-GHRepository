@@ -1,0 +1,22 @@
+name: Fixture Driver Test
+
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  FixtureDriver:
+    name: Fixture driver unit tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Test the fixture driver without credentials
+        shell: pwsh
+        run: Invoke-Pester -CI -Path ./tests/ReleaseFixture.Tests.ps1

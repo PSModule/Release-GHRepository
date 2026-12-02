@@ -1,0 +1,493 @@
+#Requires -Version 7.4
+
+BeforeAll {
+    Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath '.github', 'scripts', 'ReleaseFixture.psm1')
+
+    $script:candidate = 'a' * 40
+    $script:headSha = 'b' * 40
+    $script:mainSha = 'c' * 40
+    $script:squashSha = 'd' * 40
+    $script:producer = '/repos/PSModule/Release-GHRepository'
+    $script:fixture = '/repos/PSModule/Release-GHRepository-Test'
+    $script:runUrl = 'https://github.com/PSModule/Release-GHRepository-Test/actions/runs/50'
+    $script:fixtureRepo = @{ id = 1477027955; full_name = 'PSModule/Release-GHRepository-Test' }
+    $script:shelly = @{ id = 314722336; login = 'psmodule-s-shelly[bot]'; type = 'Bot' }
+    $script:contract = @{
+        schema    = 2
+        scenarios = @{
+            preview              = 'release:patch'
+            staged               = 'release:patch'
+            'one-step'           = 'release:patch'
+            'configured-default' = ''
+            'missing-decision'   = ''
+            skip                 = 'release:skip'
+            'ci-failure'         = 'release:patch'
+        }
+    }
+
+    function ConvertTo-TestReportComment {
+        <#
+            .SYNOPSIS
+            Create an anonymous report comment with selected field overrides.
+        #>
+        [OutputType([hashtable])]
+        [CmdletBinding()]
+        param(
+            [Parameter()]
+            [hashtable] $Fields = @{},
+
+            [Parameter()]
+            [long] $AuthorId = 41898282
+        )
+
+        $report = @{
+            schema       = 2
+            caseId       = '123-2'
+            candidate    = $script:candidate
+            scenario     = 'staged'
+            event        = 'pull_request'
+            activity     = 'labeled'
+            head         = $script:headSha
+            source       = $script:mainSha
+            testedSource = $script:mainSha
+            verified     = $true
+            oracle       = 'success'
+            run          = $script:runUrl
+            tag          = $null
+        }
+        foreach ($key in $Fields.Keys) {
+            $report[$key] = $Fields[$key]
+        }
+        @{
+            user = @{ login = 'github-actions[bot]'; id = $AuthorId; type = 'Bot' }
+            body = (
+                '<!-- release-fixture-result -->',
+                '```json',
+                ($report | ConvertTo-Json -Compress),
+                '```'
+            ) -join "`n"
+        }
+    }
+}
+
+Describe 'Resolve-ReleaseFixtureCandidate' {
+    BeforeEach {
+        $script:producerRepo = @{ id = 100; full_name = 'PSModule/Release-GHRepository' }
+        $script:pull = @{
+            number = 109
+            state  = 'open'
+            base   = @{ ref = 'main'; repo = $script:producerRepo }
+            head   = @{ ref = 'topic'; repo = $script:producerRepo; sha = $script:candidate }
+        }
+        $action = @'
+name: Test release action
+inputs: {Mode: {}, DefaultBump: {}, ReleasePlan: {}, WhatIf: {}}
+outputs:
+  Decision: {value: release}
+  BumpSource: {value: 'release:patch'}
+  ReleaseVersion: {value: '1.0.0'}
+  ReleasePlan: {value: '{}'}
+'@
+        $script:candidateMetadataPath = "$script:producer/contents/action.yml?ref=$script:candidate"
+        $script:mainMetadataPath = "$script:producer/contents/action.yml?ref=$script:mainSha"
+        $script:metadata = @{
+            $script:candidateMetadataPath = $action
+            $script:mainMetadataPath      = $action
+        }
+
+        Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
+            if ($Method -and $Method -ne 'GET') {
+                throw 'Expected a read-only request.'
+            }
+            switch ($Path) {
+                "$script:producer/pulls/109" { $script:pull }
+                "$script:producer/git/ref/heads/main" { @{ object = @{ type = 'commit'; sha = $script:mainSha } } }
+                default {
+                    if (-not $script:metadata.ContainsKey($Path)) {
+                        throw "Unexpected request: $Path"
+                    }
+                    @{
+                        type     = 'file'
+                        encoding = 'base64'
+                        content  = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script:metadata[$Path]))
+                    }
+                }
+            }
+        }
+    }
+
+    It 'uses the exact producer pull request head' {
+        Resolve-ReleaseFixtureCandidate -PullRequest '109' | Should -BeExactly $script:candidate
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
+            $Path -ceq $script:candidateMetadataPath
+        }
+    }
+
+    It 'reads the current main SHA when no pull request is supplied' {
+        Resolve-ReleaseFixtureCandidate | Should -BeExactly $script:mainSha
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
+            $Path -ceq $script:mainMetadataPath
+        }
+    }
+
+    It 'requires a compatible candidate_pr if main does not support the fixture contract' {
+        $script:metadata[$script:mainMetadataPath] = 'inputs: {WhatIf: {description: Preview}}'
+        { Resolve-ReleaseFixtureCandidate } | Should -Throw '*candidate_pr*'
+    }
+
+    It 'rejects a producer pull request that does not declare the required version output' {
+        $action = $script:metadata[$script:candidateMetadataPath]
+        $script:metadata[$script:candidateMetadataPath] = $action.Replace('  ReleaseVersion:', '  LegacyVersion:')
+        { Resolve-ReleaseFixtureCandidate -PullRequest '109' } | Should -Throw '*outputs.ReleaseVersion*'
+    }
+
+    It 'rejects malformed candidate action metadata' {
+        $script:metadata[$script:candidateMetadataPath] = 'inputs: {'
+        { Resolve-ReleaseFixtureCandidate -PullRequest '109' } | Should -Throw '*action.yml*'
+    }
+
+    It 'rejects a fork even when the head SHA is available' {
+        $script:pull.head.repo = @{ id = 101; full_name = 'example/Release-GHRepository' }
+        { Resolve-ReleaseFixtureCandidate -PullRequest '109' } | Should -Throw '*open same-repository*'
+    }
+
+    It 'rejects a pull request not targeting main' {
+        $script:pull.base.ref = 'maintenance'
+        { Resolve-ReleaseFixtureCandidate -PullRequest '109' } | Should -Throw '*open same-repository*'
+    }
+
+    It 'rejects a closed pull request' {
+        $script:pull.state = 'closed'
+        { Resolve-ReleaseFixtureCandidate -PullRequest '109' } | Should -Throw '*open same-repository*'
+    }
+
+    It 'rejects an arbitrary ref in place of a number before making a request' {
+        { Resolve-ReleaseFixtureCandidate -PullRequest 'refs/heads/topic' } | Should -Throw
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly
+    }
+}
+
+Describe 'Find-ReleaseFixtureReport' {
+    BeforeEach {
+        $script:case = @{
+            caseId    = '123-2'
+            candidate = $script:candidate
+            scenario  = 'staged'
+            event     = 'pull_request'
+            activity  = 'labeled'
+            head      = $script:headSha
+        }
+    }
+
+    It 'selects the exact labeled report instead of older or unrelated reports' {
+        $comments = @(
+            (ConvertTo-TestReportComment -Fields @{ head = 'f' * 40 }),
+            (ConvertTo-TestReportComment -Fields @{ activity = 'opened' }),
+            (ConvertTo-TestReportComment),
+            (ConvertTo-TestReportComment -Fields @{ caseId = '123-1' }),
+            (ConvertTo-TestReportComment -Fields @{ candidate = 'f' * 40 }),
+            (ConvertTo-TestReportComment -Fields @{ scenario = 'one-step' }),
+            (ConvertTo-TestReportComment -AuthorId 100)
+        )
+        $result = Find-ReleaseFixtureReport -Comments $comments -Case $script:case
+        $result.run | Should -BeExactly $script:runUrl
+        ($null -eq $result.tag) | Should -BeTrue
+    }
+
+    It 'does not accept a report that copies the bot login with a different author ID' {
+        $comments = @(ConvertTo-TestReportComment -AuthorId 100)
+        Find-ReleaseFixtureReport -Comments $comments -Case $script:case | Should -BeNullOrEmpty
+    }
+
+    It 'accepts an opened missing-decision report with no tag and a failed workflow' {
+        $script:case.scenario = 'missing-decision'
+        $script:case.activity = 'opened'
+        $fields = @{
+            scenario   = 'missing-decision'
+            activity   = 'opened'
+            conclusion = 'failure'
+            tag        = $null
+        }
+        $comments = @(
+            (ConvertTo-TestReportComment -Fields $fields),
+            @{ user = $null; body = 'Unrelated comment from a deleted user.' }
+        )
+        $result = Find-ReleaseFixtureReport -Comments $comments -Case $script:case
+        $result.run | Should -BeExactly $script:runUrl
+        $result.tag | Should -BeNullOrEmpty
+    }
+
+    It 'does not accept a report for another push SHA' {
+        $script:case.event = 'push'
+        $script:case.source = $script:squashSha
+        $comments = @(ConvertTo-TestReportComment -Fields @{ event = 'push' })
+        Find-ReleaseFixtureReport -Comments $comments -Case $script:case | Should -BeNullOrEmpty
+    }
+
+    It 'accepts successful push evidence at the exact squash SHA despite workflow failure' {
+        $script:case.event = 'push'
+        $script:case.scenario = 'ci-failure'
+        $script:case.source = $script:squashSha
+        $comments = @(ConvertTo-TestReportComment -Fields @{
+                event        = 'push'
+                activity     = $null
+                scenario     = 'ci-failure'
+                source       = $script:squashSha
+                testedSource = $script:squashSha
+                conclusion   = 'failure'
+                tag          = $null
+            })
+        $result = Find-ReleaseFixtureReport -Comments $comments -Case $script:case
+        $result.run | Should -BeExactly $script:runUrl
+        $result.tag | Should -BeNullOrEmpty
+    }
+
+    It 'rejects <Name> on the latest matching report' -ForEach @(
+        @{ Name = 'a different tested SHA'; Fields = @{ testedSource = ('f' * 40) }; ExpectedError = '*testedSource*' }
+        @{ Name = 'a string in place of a boolean'; Fields = @{ verified = 'true' }; ExpectedError = '*verified*' }
+        @{ Name = 'a failed verification'; Fields = @{ verified = $false }; ExpectedError = '*verified*' }
+        @{ Name = 'an unsuccessful oracle'; Fields = @{ oracle = 'failure' }; ExpectedError = '*oracle*' }
+        @{ Name = 'a run URL outside the fixture'; Fields = @{ run = 'https://example.invalid/actions/runs/50' }; ExpectedError = '*run URL*' }
+    ) {
+        $comments = @((ConvertTo-TestReportComment), (ConvertTo-TestReportComment -Fields $Fields))
+        { Find-ReleaseFixtureReport -Comments $comments -Case $script:case } | Should -Throw $ExpectedError
+    }
+
+    It 'rejects a non-null tag in a <Name> report' -ForEach @(
+        @{ Name = 'pull request'; Scenario = 'staged'; Event = 'pull_request' }
+        @{ Name = 'preview push'; Scenario = 'preview'; Event = 'push' }
+        @{ Name = 'skip push'; Scenario = 'skip'; Event = 'push' }
+    ) {
+        $script:case.scenario = $Scenario
+        $script:case.event = $Event
+        $script:case.source = $script:squashSha
+        $comments = @(ConvertTo-TestReportComment -Fields @{
+                scenario     = $Scenario
+                event        = $Event
+                source       = $script:squashSha
+                testedSource = $script:squashSha
+                tag          = 'v1.2.3'
+            })
+        { Find-ReleaseFixtureReport -Comments $comments -Case $script:case } | Should -Throw '*tag*'
+    }
+
+    It 'rejects a staged push report without its published stable tag' {
+        $script:case.event = 'push'
+        $script:case.source = $script:squashSha
+        $comments = @(ConvertTo-TestReportComment -Fields @{
+                event        = 'push'
+                source       = $script:squashSha
+                testedSource = $script:squashSha
+                tag          = $null
+            })
+        { Find-ReleaseFixtureReport -Comments $comments -Case $script:case } | Should -Throw '*stable tag*'
+    }
+
+    It 'reports the stable tag from a verified staged push' {
+        $script:case.event = 'push'
+        $script:case.source = $script:squashSha
+        $comments = @(ConvertTo-TestReportComment -Fields @{
+                event        = 'push'
+                source       = $script:squashSha
+                testedSource = $script:squashSha
+                tag          = 'v1.2.3'
+            })
+        (Find-ReleaseFixtureReport -Comments $comments -Case $script:case).tag | Should -BeExactly 'v1.2.3'
+    }
+}
+
+Describe 'Start-ReleaseFixtureCase' {
+    BeforeEach {
+        $script:active = @()
+        $script:releases = @()
+        $script:prBody = $null
+        $script:caseWrite = $null
+        $script:contractAtMain = $false
+
+        Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
+            $effectiveMethod = $Method ?? 'GET'
+            switch ("$effectiveMethod $Path") {
+                "GET $script:fixture" { $script:fixtureRepo + @{ default_branch = 'main' } }
+                "GET $script:fixture/pulls?state=open" { $script:active }
+                "GET $script:fixture/git/ref/heads/main" { @{ object = @{ type = 'commit'; sha = $script:mainSha } } }
+                "GET $script:fixture/contents/tests/FixtureContract.json?ref=$script:mainSha" {
+                    $script:contractAtMain = $true
+                    $json = ConvertTo-Json -InputObject $script:contract -Depth 4 -Compress
+                    @{
+                        type     = 'file'
+                        encoding = 'base64'
+                        content  = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+                    }
+                }
+                "GET $script:fixture/releases" { $script:releases }
+                "GET $script:fixture/git/ref/tags/v1.10.0" { @{ object = @{ type = 'tag'; sha = ('f' * 40) } } }
+                "GET $script:fixture/git/tags/$('f' * 40)" { @{ object = @{ type = 'commit'; sha = $script:squashSha } } }
+                "GET $script:fixture/git/commits/$script:squashSha" { @{ sha = $script:squashSha } }
+                "GET $script:fixture/compare/$script:squashSha...$script:mainSha" { @{ status = 'ahead' } }
+                "GET $script:fixture/labels/release%3Apatch" { @{ name = 'release:patch' } }
+                "POST $script:fixture/git/refs" {
+                    if (-not $script:contractAtMain -or $Body.ref -cne 'refs/heads/release-fixture/123-2' -or
+                        $Body.sha -cne $script:mainSha) {
+                        throw 'Expected a new branch at the main SHA used to read the contract.'
+                    }
+                    @{ ref = $Body.ref; object = @{ sha = $Body.sha } }
+                }
+                "PUT $script:fixture/contents/tests/cases/123-2.json" {
+                    $script:caseWrite = $Body
+                    @{
+                        commit = @{ sha = $script:headSha; parents = @(@{ sha = $script:mainSha }) }
+                    }
+                }
+                "POST $script:fixture/pulls" {
+                    $script:prBody = $Body.body
+                    @{
+                        number = 40
+                        state  = 'open'
+                        user   = $script:shelly
+                        base   = @{ ref = 'main'; repo = $script:fixtureRepo; sha = $script:mainSha }
+                        head   = @{ ref = $Body.head; repo = $script:fixtureRepo; sha = $script:headSha }
+                    }
+                }
+                default { throw "Unexpected request: $Method $Path" }
+            }
+        }
+    }
+
+    It 'uses initial with no published stable release and adds only the candidate case' {
+        $result = Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2'
+        $script:prBody -split "`n" | Should -Contain "<!-- release-range: initial...$script:mainSha -->"
+        $script:caseWrite.branch | Should -BeExactly 'release-fixture/123-2'
+        $script:caseWrite.ContainsKey('sha') | Should -BeFalse
+        $caseData = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($script:caseWrite.content)) |
+            ConvertFrom-Json -AsHashtable
+        $caseData.Count | Should -Be 2
+        $caseData.scenario | Should -BeExactly 'staged'
+        $caseData.candidate | Should -BeExactly $script:candidate
+        $result.head | Should -BeExactly $script:headSha
+        $result.activity | Should -BeExactly 'labeled'
+    }
+
+    It 'uses the peeled commit of the greatest published stable tag' {
+        $script:releases = @(
+            @{ tag_name = 'v1.10.0'; draft = $false; prerelease = $false },
+            @{ tag_name = 'v1.9.9'; draft = $false; prerelease = $false },
+            @{ tag_name = 'v3.0.0'; draft = $true; prerelease = $false },
+            @{ tag_name = 'v2.0.0'; draft = $false; prerelease = $true },
+            @{ tag_name = 'v4'; draft = $false; prerelease = $false }
+        )
+        $null = Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2'
+        $script:prBody -split "`n" | Should -Contain "<!-- release-range: $script:squashSha...$script:mainSha -->"
+    }
+
+    It 'refuses <Name> until main itself is the published stable source' -ForEach @(
+        @{ Name = 'configured-default' }
+        @{ Name = 'missing-decision' }
+    ) {
+        $script:releases = @(@{ tag_name = 'v1.10.0'; draft = $false; prerelease = $false })
+        { Start-ReleaseFixtureCase -Scenario $Name -Candidate $script:candidate -CaseId '123-2' } |
+            Should -Throw '*published stable source*'
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Method -in 'POST', 'PUT'
+        }
+    }
+
+    It 'refuses to write when a fixture pull request is already open' {
+        $script:active = @(@{
+                number = 39
+                user   = $script:shelly
+                base   = @{ ref = 'main'; repo = $script:fixtureRepo }
+                head   = @{ ref = 'release-fixture/122-1'; repo = $script:fixtureRepo }
+            })
+        { Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2' } |
+            Should -Throw '*already open*'
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Method -in 'POST', 'PUT'
+        }
+    }
+
+    It 'ignores <Name> with the fixture branch prefix' -ForEach @(
+        @{ Name = 'a fork pull request'; Base = 'main'; Fork = $true }
+        @{ Name = 'a pull request to another branch'; Base = 'maintenance'; Fork = $false }
+    ) {
+        $headRepo = $script:fixtureRepo
+        if ($Fork) {
+            $headRepo = @{ id = 100; full_name = 'example/Release-GHRepository-Test' }
+        }
+        $script:active = @(@{
+                number = 39
+                user   = $script:shelly
+                base   = @{ ref = $Base; repo = $script:fixtureRepo }
+                head   = @{ ref = 'release-fixture/122-1'; repo = $headRepo }
+            })
+
+        $result = Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2'
+
+        $result.number | Should -Be 40
+    }
+}
+
+Describe 'Get-MergedReleaseFixtureCase' {
+    BeforeEach {
+        $script:pull = @{
+            state            = 'closed'
+            merged           = $true
+            number           = 40
+            commits          = 1
+            merge_commit_sha = $script:squashSha
+            user             = $script:shelly
+            base             = @{ ref = 'main'; repo = $script:fixtureRepo }
+            head             = @{ ref = 'release-fixture/123-2'; repo = $script:fixtureRepo; sha = $script:headSha }
+        }
+        $script:squash = @{
+            sha     = $script:squashSha
+            parents = @(@{ sha = $script:mainSha })
+            files   = @(@{ filename = 'tests/cases/123-2.json'; status = 'added' })
+        }
+        $script:caseByRef = @{
+            $script:headSha   = @{ scenario = 'staged'; candidate = $script:candidate }
+            $script:squashSha = @{ scenario = 'staged'; candidate = $script:candidate }
+        }
+
+        Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
+            if ($Method -and $Method -ne 'GET') {
+                throw 'Expected a read-only request.'
+            }
+            switch -Wildcard ($Path) {
+                "$script:fixture/pulls/40" { $script:pull }
+                "$script:fixture/commits/$script:squashSha" { $script:squash }
+                "$script:fixture/contents/tests/cases/123-2.json?ref=*" {
+                    $ref = ($Path -split 'ref=')[1]
+                    $json = ConvertTo-Json -InputObject $script:caseByRef[$ref] -Compress
+                    @{
+                        type     = 'file'
+                        encoding = 'base64'
+                        content  = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+                    }
+                }
+                default { throw "Unexpected request: $Path" }
+            }
+        }
+    }
+
+    It 'binds the case and head to the exact merged source' {
+        $result = Get-MergedReleaseFixtureCase -PullRequest '40'
+        $result.source | Should -BeExactly $script:squashSha
+        $result.head | Should -BeExactly $script:headSha
+        $result.candidate | Should -BeExactly $script:candidate
+    }
+
+    It 'refuses a pull request that was only closed' {
+        $script:pull.merged = $false
+        { Get-MergedReleaseFixtureCase -PullRequest '40' } | Should -Throw '*merged*'
+    }
+
+    It 'refuses a two-parent merge commit' {
+        $script:squash.parents += @{ sha = $script:headSha }
+        { Get-MergedReleaseFixtureCase -PullRequest '40' } | Should -Throw '*squash*'
+    }
+
+    It 'refuses a different case payload at the merge SHA' {
+        $script:caseByRef[$script:squashSha].candidate = 'f' * 40
+        { Get-MergedReleaseFixtureCase -PullRequest '40' } | Should -Throw '*case payload*'
+    }
+}
