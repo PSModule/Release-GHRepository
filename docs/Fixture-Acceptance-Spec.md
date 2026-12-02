@@ -14,13 +14,17 @@ action for each run.
 1. **Automatic start.** A pull request commit starts the verification. The exact producer commit SHA is the code under test.
 2. **Isolation and initial state.** The tests run in a test repository that is separate from production. Before each run,
    the harness checks that this repository is in the expected clean state, and it fails if it is not.
-3. **Case matrix.** A fixed, deterministic set of scenarios runs. Each scenario uses real GitHub pull request events, real
-   default-branch events, and real releases and tags.
+3. **Case matrix.** A fixed, deterministic set of scenarios runs. Each scenario uses real GitHub pull request events and
+   real default-branch events. A case that must publish creates a real release and tag. A case that must not publish
+   (for example, `preview`, `skip`, or a failure case) has an explicit assertion that no release or tag changed.
 4. **Evidence.** Each case produces its own outcome evidence. A source other than the candidate code checks that evidence.
-   The evidence is bound to the producer SHA, the case, and the pull request head.
+   The evidence is bound to the producer SHA, the case, and the pull request head. For a publish path, it is also bound
+   to the tested squash commit and the tag target.
 5. **No per-run approval.** No person approves or merges a test repository pull request for a run.
-6. **Secret and write boundaries.** Candidate jobs receive no provisioning secrets. They cannot write to production.
-   Only the trusted harness can write to the test repository.
+6. **Secret and write boundaries.** Only the trusted harness does provisioning, fixture setup, pull request
+   orchestration, cleanup, and evidence checks. Candidate jobs never receive provisioning credentials and cannot write to
+   production. A candidate job may publish releases and tags only in its own isolated fixture, with a least-privilege token
+   scoped to that fixture.
 7. **Visible failure.** Stale, missing, failed, or timed-out evidence fails the run.
 
 ## Open design choice
