@@ -8,8 +8,8 @@ function Get-TestSeedTree {
     param()
 
     $seedPath = Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath 'fixtures', 'release-fixture', 'seed'
-    $root = (Resolve-Path -Path $seedPath).Path
-    $entries = foreach ($file in Get-ChildItem -Path $root -Recurse -File) {
+    $root = (Resolve-Path -LiteralPath $seedPath).Path
+    $entries = foreach ($file in Get-ChildItem -LiteralPath $root -Recurse -File -Force) {
         $bytes = [IO.File]::ReadAllBytes($file.FullName)
         $prefix = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0")
         $hash = [Security.Cryptography.SHA1]::HashData([byte[]] ($prefix + $bytes))

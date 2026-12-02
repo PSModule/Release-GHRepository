@@ -469,15 +469,15 @@ function Get-ReleaseFixtureSeed {
         .SYNOPSIS
         Read the versioned seed of the trusted fixture files. Return each path with its git blob SHA.
     #>
-    [OutputType([hashtable])]
+    [OutputType([System.Collections.Generic.Dictionary[string, string]])]
     [CmdletBinding()]
     param()
 
-    if (-not (Test-Path -Path $seedRoot -PathType Container)) {
+    if (-not (Test-Path -LiteralPath $seedRoot -PathType Container)) {
         throw "The fixture seed directory is missing: $seedRoot"
     }
-    $seed = @{}
-    foreach ($file in Get-ChildItem -Path $seedRoot -Recurse -File) {
+    $seed = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($file in Get-ChildItem -LiteralPath $seedRoot -Recurse -File -Force) {
         $bytes = [IO.File]::ReadAllBytes($file.FullName)
         $prefix = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0")
         $hash = [Security.Cryptography.SHA1]::HashData([byte[]] ($prefix + $bytes))
@@ -514,7 +514,7 @@ function Assert-ReleaseFixtureSeed {
     if ($tree['truncated'] -ne $false) {
         throw "The file list of fixture main at $Main is incomplete, so the trusted files cannot be checked."
     }
-    $actual = @{}
+    $actual = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     foreach ($entry in $tree['tree']) {
         if ($entry['type'] -cne 'blob' -or $entry['path'] -cnotmatch $trustedPathPattern -or $entry['path'] -clike 'tests/cases/*') {
             continue
@@ -1372,6 +1372,8 @@ function Merge-ReleaseFixtureCase {
 
     $laneInfo = Get-ReleaseFixtureLane -Name $Lane
     $case = Get-ReleaseFixtureOpenCase -PullRequest $PullRequest -ExpectedHead $ExpectedHead -Lane $Lane
+    # The head holds the trusted files that run after the merge. This covers a resumed case as well as a new one.
+    Assert-ReleaseFixtureSeed -Main $ExpectedHead -Lane $Lane
     Wait-ReleaseFixtureCheck -Case $case -TimeoutSeconds $TimeoutSeconds -PollSeconds $PollSeconds
     # Read the pull request again so a push or a main change during the wait stops the merge.
     $case = Get-ReleaseFixtureOpenCase -PullRequest $PullRequest -ExpectedHead $ExpectedHead -Lane $Lane

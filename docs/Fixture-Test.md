@@ -20,10 +20,10 @@ Before it writes a case, the driver reads the file list of fixture `main` and co
 `tests/`, and `tests-baseline/`, except `tests/cases/`) with the seed by git blob SHA. A missing, changed, or extra file fails the
 run before any write. The check uses the seed in the producer commit that runs the workflow. The preflight reads and does not
 repair the fixture. To change a trusted fixture file, change the seed in a producer pull request, and then update the fixture
-`main` to match it. The resume of an open case does not call this check. The resume already requires fixture `main` to be the
-exact commit that it expects.
+`main` to match it. The merge of an open case, including the resume of a legacy case, runs the same check on the case head before
+it merges, so a resumed case with changed trusted files is refused. Path matching is case-sensitive and includes hidden paths.
 
-The seed files keep their exact bytes (`-text` in `.gitattributes`). Do not reformat them.
+The seed files keep their exact bytes (`-text -whitespace` in `.gitattributes`). Do not reformat them.
 
 Maintenance check: `Assert-ReleaseFixtureSeed -Main <fixture main SHA>` with a read token prints nothing when the files match.
 

@@ -2,6 +2,7 @@
 
 BeforeAll {
     Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath '.github', 'scripts', 'ReleaseFixture.psm1')
+    . (Join-Path -Path $PSScriptRoot -ChildPath 'Get-TestSeedTree.ps1')
 
     $script:baseline = '750abed0ecab02394554b610dc3aa191e75e3248'
     $script:mainSha = 'c' * 40
@@ -106,6 +107,7 @@ Describe 'Deterministic fixture merge' {
         $script:repo = @{
             main    = $script:mainSha
             checks  = @(New-TestCheckSet -Suite 1, 2)
+            tree    = Get-TestSeedTree
             runs    = @((New-TestWorkflowRun -Suite 1), (New-TestWorkflowRun -Suite 2))
             pull    = @{
                 state   = 'open'
@@ -137,6 +139,7 @@ Describe 'Deterministic fixture merge' {
             switch -Regex ("$effectiveMethod $rest") {
                 '\AGET /pulls/6\z' { return $state.pull }
                 '\AGET /git/ref/heads/main\z' { return @{ object = @{ type = 'commit'; sha = $state.main } } }
+                '\AGET /git/trees/(?<sha>[0-9a-f]{40})\?recursive=1\z' { return $state.tree }
                 '\AGET /actions/workflows/Release-Test\.yml/runs\?event=pull_request&head_sha=[0-9a-f]{40}&per_page=100\z' {
                     return @{ total_count = $state.runs.Count; workflow_runs = @($state.runs) }
                 }
@@ -413,6 +416,11 @@ Describe 'Deterministic fixture merge' {
                 Error = '*concluded failure*'
             }
             @{ Name = 'a check is missing'; Setup = { $script:repo.checks = @() }; Error = '*did not pass in time*' }
+            @{
+                Name  = 'the trusted files drifted'
+                Setup = { $script:repo.tree.tree[0].sha = 'e' * 40 }
+                Error = '*do not match the versioned seed*'
+            }
         ) {
             & $Setup
             $merge = @{ PullRequest = 6; ExpectedHead = $script:head; Lane = 'Legacy'; TimeoutSeconds = 0.2; PollSeconds = 0.05; Confirm = $false }

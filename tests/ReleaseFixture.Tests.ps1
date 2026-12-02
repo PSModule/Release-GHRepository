@@ -297,6 +297,40 @@ Describe 'Find-ReleaseFixtureReport' {
     }
 }
 
+Describe 'Assert-ReleaseFixtureSeed' {
+    BeforeEach {
+        $script:fixtureTree = Get-TestSeedTree
+        Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture { $script:fixtureTree }
+    }
+
+    It 'covers the hidden workflow files with the blob SHAs that the fixture API returned' {
+        # Recorded from the git tree of fixture main d1a37576. This does not use the module or the test helper.
+        $known = @{
+            '.github/workflows/Legacy-Baseline.yml'     = '12eeefd061b223e47fc20a88e473cc5fadd2df99'
+            '.github/workflows/Legacy-Release-Test.yml' = 'cc3390f7937fd5d3de4a31c010811e3331179073'
+            '.github/workflows/Release-Test.yml'        = '3d598ba59a8ef49f7224cfd70339310a2301b286'
+        }
+        $seed = InModuleScope ReleaseFixture { Get-ReleaseFixtureSeed }
+        $seed.Count | Should -Be 14
+        foreach ($path in $known.Keys) {
+            $seed[$path] | Should -BeExactly $known[$path]
+        }
+        { Assert-ReleaseFixtureSeed -Main $script:mainSha } | Should -Not -Throw
+    }
+
+    It 'rejects a fixture file that only differs in letter case' {
+        $entry = $script:fixtureTree.tree | Where-Object path -CEQ 'tests/FixtureContract.json'
+        $entry.path = 'tests/fixturecontract.json'
+        $message = '*missing: tests/FixtureContract.json*unexpected: tests/fixturecontract.json*'
+        { Assert-ReleaseFixtureSeed -Main $script:mainSha } | Should -Throw $message
+    }
+
+    It 'rejects a fixture file with another mode' {
+        $script:fixtureTree.tree[0].mode = '120000'
+        { Assert-ReleaseFixtureSeed -Main $script:mainSha } | Should -Throw '*drifted*'
+    }
+}
+
 Describe 'Start-ReleaseFixtureCase' {
     BeforeEach {
         $script:active = @()
