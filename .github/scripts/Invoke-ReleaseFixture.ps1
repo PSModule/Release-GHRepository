@@ -14,7 +14,7 @@
 param(
     # Resolve a producer SHA, start a fixture case, verify a merged fixture case, or run a baseline-first pair step.
     [Parameter(Mandatory)]
-    [ValidateSet('Resolve', 'Start', 'Verify', 'StartLegacy', 'StartPairCandidate', 'ComparePair', 'RunPair', 'RunLegacy')]
+    [ValidateSet('Resolve', 'Start', 'Run', 'Verify', 'StartLegacy', 'StartPairCandidate', 'ComparePair', 'RunPair', 'RunLegacy')]
     [string] $Mode,
 
     # Producer pull request number in Resolve mode or fixture pull request number in Verify mode.
@@ -114,6 +114,27 @@ switch ($Mode) {
         }
         Add-ReleaseFixtureLabel -Case $case -Confirm:$false
         $runType = 'Open pull request'
+    }
+    'Run' {
+        $caseId = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+        if (-not $PSCmdlet.ShouldProcess("Fixture case $caseId", 'Run')) {
+            return
+        }
+        $progress = {
+            param($Line)
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @("- $Line")
+            Write-Information -MessageData $Line -InformationAction Continue
+        }
+        $run = Invoke-ReleaseFixtureRun -Scenario $Scenario -Candidate $Candidate -CaseId $caseId -Progress $progress -Confirm:$false
+        $summary = "Case: $($run.case.caseId) | Scenario: $($run.case.scenario) | Candidate: $($run.case.candidate)"
+        if ($null -ne $run.merged) {
+            $summary += " | Squash SHA: $($run.merged.source)"
+            if ($null -ne $run.pushReport.tag) {
+                $summary += " | Tag: $($run.pushReport.tag)"
+            }
+        }
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @('', $summary, '')
+        return
     }
     'StartLegacy' {
         $caseId = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"

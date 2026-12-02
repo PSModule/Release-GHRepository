@@ -3,24 +3,36 @@
 Maintainers can run [Fixture Test](../.github/workflows/Fixture-Test.yml) from `main` in this repository after the
 [fixture repository](https://github.com/PSModule/Release-GHRepository-Test) has the schema-2 contract and workflows.
 
-| Input | Start a case | Verify a push |
+| Input | Run a case | Verify a push (recovery) |
 | --- | --- | --- |
 | `scenario` | `preview` (default), `staged`, `one-step`, `configured-default`, `missing-decision`, `skip`, or `ci-failure` | Ignored |
-| `candidate_pr` | Number of an open pull request from this repository to `main`. Omit only if producer `main` supports the fixture contract. | Omit |
+| `candidate_pr` | Number of an open pull request from this repository to `main`. Omit it to test the dispatched producer `main`, if it supports the fixture contract. | Omit |
 | `fixture_pr` | Omit | Number of the merged fixture pull request |
 
 The driver reads `action.yml` at the selected commit before it requests a fixture write token. The action must declare the
-`Mode`, `DefaultBump`, `ReleasePlan`, and `WhatIf` inputs and the `Decision`, `BumpSource`, `ReleaseVersion`, and `ReleasePlan`
+`Mode`, `DefaultBump`, `ReleasePlan`, and `WhatIf` inputs and the `Decision`, `BumpSource`, `ReleasePlan`, and `ReleaseVersion`
 outputs. If producer `main` does not declare them, select a compatible pull request with `candidate_pr`.
 
-1. Start one case. The driver opens a fixture pull request and links it in the job summary. It waits up to ten minutes for the
-   fixture report for the `labeled` event, or the `opened` event if the case has no label.
-2. Read the open-run link in the job summary. Close `missing-decision` without merging. For a case that needs push evidence, use
-   the fixture repository's normal independent approval and squash merge. The driver does not approve, merge, or close pull requests.
-3. After the squash merge, dispatch again with `fixture_pr`. The driver uses a read-only token and links the final run for the exact
-   squash commit. It checks the bot's verification and oracle results, not the overall workflow status.
+One dispatch runs one scenario from start to finish. No person approves or merges a fixture pull request. The job uses the
+fixture-only Shelly token. Candidate code never receives this token, and the App never approves its own pull request.
 
-Limit: Fixture Test still needs these manual steps. It does not merge, so an independent person must approve and squash merge, and then dispatch again with `fixture_pr`. The automated merge exists only in Fixture Pair Test (`run-pair` and `run-legacy`), for the `one-step` `release:patch` pair. Fixture Test needs separate work to get the same automation.
+1. The driver opens a fixture pull request for the exact candidate SHA, adds the scenario label, and links the pull request in the job
+   summary. It waits up to ten minutes for the open report: the `labeled` event, or the `opened` event if the case has no label.
+2. For every scenario except `missing-decision`, the driver waits for the fixture checks of the exact head (see the check rules in
+   the pair section), and then squash merges with the merge API bound to that head SHA. The merge result must be one squash commit that
+   adds only the case file. It then waits up to ten minutes for the push report for the exact squash commit and checks the bot's
+   verification and oracle results, not the overall workflow status. The `ci-failure`, `skip`, and `preview` scenarios use the same flow.
+   Their reports must have `tag: null`.
+3. For `missing-decision`, the driver verifies the open report and then closes only that validated pull request without a merge.
+
+If a run stops after the merge (for example, a timeout while it waits for the push report), dispatch again with `fixture_pr`. The driver
+uses a read-only token and links the final run for the exact squash commit. Do not use this recovery path for any other purpose.
+
+The job fails visibly if the checks are stale, failed, cancelled, timed out, or missing, or if the head changed. It then leaves the open
+fixture pull request for inspection. Close it, or fix the cause and finish it, before you start another case.
+Fixture Test does not run all scenarios in one dispatch and has no push trigger.
+
+The prerequisite from the pair section applies: an organization owner must give the Shelly App the pull-request-only bypass first.
 
 The `staged`, `one-step`, and `configured-default` push reports must include a stable tag. All other reports must use `tag: null`.
 
@@ -68,10 +80,13 @@ For each lane, the driver does these steps:
 
 1. It opens the fixture pull request for the exact case. For the candidate lane, the producer SHA comes from the explicit
    `candidate_pr` number (an open pull request from this repository).
-2. It waits up to the timeout for the `Select the case and record the inventory` and `Test the exact commit` checks on the
-   exact head. The read is unauthenticated, GET-only, and limited to the public check runs of that one fixture commit. The driver
-   checks that every check run has the exact head SHA. It groups the required jobs by check suite (one suite for each pull request
-   event). A suite counts only if it has both jobs, from the Actions app, with success. A labeled case needs two such suites.
+2. It waits up to the timeout for the fixture checks of the exact head. The reads are unauthenticated and GET-only. They are limited
+   to one fixture commit: the runs of `Release-Test.yml` for the event `pull_request`, and the check runs. Only `Release-Test.yml`
+   runs count (the legacy workflow runs only on closed). Each accepted run must be complete with success, and must match the exact
+   workflow path, event, head SHA, case branch, fixture repository (as base and head), and pull request number. Any other run for that
+   head fails the job. The driver then reads the check runs, checks that every one has the exact head SHA, and groups the required jobs
+   `Select the case and record the inventory` and `Test the exact commit` by check suite. A suite counts only if it is one of the
+   accepted suites and has both jobs, from the Actions app, with success. A labeled case needs two such suites.
 3. It squash merges with the merge API bound to the exact head SHA. GitHub rejects the call if the head changed.
 4. It verifies the squash (one parent, one added case file) and the bot report, oracle, and inventory.
 
@@ -89,7 +104,7 @@ One-time prerequisites (an organization owner must do these; no workflow can):
 - Replace the inherited GitHub Flow ruleset (ID `19735208`) for `Release-GHRepository-Test` only. Use equivalent protection with the
   Shelly App (App ID `4528702`) as a bypass actor for pull requests only.
 
-The Shelly App needs no `Checks` permission. Do not add it. The unauthenticated read has the GitHub limit of 60 requests each hour for each runner IP address. The driver polls every 20 seconds, so one wait of ten minutes uses about 30 requests. If GitHub refuses the read, the job fails.
+The Shelly App needs no `Checks` permission. Do not add it. The unauthenticated read has the GitHub limit of 60 requests each hour for each runner IP address. The driver polls every 30 seconds, and one poll uses one request while a run is still pending (two when the runs are complete). A wait of ten minutes therefore uses at most about 40 requests. Each process also stops itself after 50 unauthenticated requests, which is the budget for both lanes of one job. If GitHub refuses the read, the job fails.
 
 ### Get the before result first (`run-legacy`)
 

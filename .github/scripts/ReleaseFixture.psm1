@@ -16,6 +16,12 @@ $shaPattern = '\A[0-9a-f]{40}\z'
 $actionsAppId = 15368
 $requiredChecks = 'Select the case and record the inventory', 'Test the exact commit'
 $failedConclusions = 'failure', 'cancelled', 'timed_out', 'action_required', 'stale', 'startup_failure'
+# Only this fixture workflow runs on a pull request. Its suites are the only suites that count as pre-merge evidence.
+$prWorkflowFile = 'Release-Test.yml'
+$prWorkflowPath = ".github/workflows/$prWorkflowFile"
+# The unauthenticated REST limit is 60 requests per hour for each IP. One process may use at most this many of them.
+$anonymousLimit = 50
+$script:anonymousRequests = 0
 $versionCore = 'v(?<major>0|[1-9][0-9]*)\.(?<minor>0|[1-9][0-9]*)\.(?<patch>0|[1-9][0-9]*)'
 $scenarioLabels = @{
     preview              = 'release:patch'
@@ -64,7 +70,7 @@ function Invoke-ReleaseFixtureRequest {
         [string] $TokenVariable = 'GH_TOKEN',
 
         [Parameter()]
-        [ValidateSet('GET', 'POST', 'PUT')]
+        [ValidateSet('GET', 'POST', 'PUT', 'PATCH')]
         [string] $Method = 'GET',
 
         [Parameter()]
@@ -73,7 +79,7 @@ function Invoke-ReleaseFixtureRequest {
         [Parameter()]
         [switch] $Paged,
 
-        # Send no credentials. Only GET for one public fixture commit's check runs is allowed.
+        # Send no credentials. Only GET for one public fixture commit's check runs and its Release-Test.yml runs is allowed.
         [Parameter()]
         [switch] $Anonymous
     )
@@ -83,10 +89,17 @@ function Invoke-ReleaseFixtureRequest {
         'X-GitHub-Api-Version' = '2026-03-10'
     }
     if ($Anonymous) {
-        $allowed = "\A$([regex]::Escape($fixtureApi))/commits/[0-9a-f]{40}/check-runs\?per_page=100\z"
-        if ($Method -cne 'GET' -or $null -ne $Body -or $Path -cnotmatch $allowed) {
-            throw "An anonymous request may only read check runs of one fixture commit: $Method $Path"
+        $api = [regex]::Escape($fixtureApi)
+        $workflowFile = [regex]::Escape($prWorkflowFile)
+        $checkRuns = "$api/commits/[0-9a-f]{40}/check-runs\?per_page=100"
+        $workflowRuns = "$api/actions/workflows/$workflowFile/runs\?event=pull_request&head_sha=[0-9a-f]{40}&per_page=100"
+        if ($Method -cne 'GET' -or $null -ne $Body -or $Path -cnotmatch "\A(?:$checkRuns|$workflowRuns)\z") {
+            throw "An anonymous request may only read the check runs and $prWorkflowFile runs of one fixture commit: $Method $Path"
         }
+        if ($script:anonymousRequests -ge $anonymousLimit) {
+            throw "This job used its budget of $anonymousLimit unauthenticated requests. Run it again later."
+        }
+        $script:anonymousRequests++
     } else {
         $value = [Environment]::GetEnvironmentVariable($TokenVariable)
         if ([string]::IsNullOrWhiteSpace($value)) {
@@ -1061,7 +1074,11 @@ function Get-ReleaseFixtureOpenCase {
 
         [Parameter()]
         [ValidateSet('Candidate', 'Legacy')]
-        [string] $Lane = 'Candidate'
+        [string] $Lane = 'Candidate',
+
+        # Accept only a missing-decision case, which is closed without a merge. Without it, refuse that case.
+        [Parameter()]
+        [switch] $ForClose
     )
 
     $laneInfo = Get-ReleaseFixtureLane -Name $Lane
@@ -1102,9 +1119,13 @@ function Get-ReleaseFixtureOpenCase {
         $payload.scenario -isnot [string] -or $payload.scenario -cnotin $scenarioLabels.Keys) {
         throw "The case payload at the fixture pull request head is not valid: $url"
     }
-    if ($payload.scenario -ceq 'missing-decision') {
+    if ($payload.scenario -ceq 'missing-decision' -and -not $ForClose) {
         throw "The missing-decision case must be closed without merging: $url"
     }
+    if ($payload.scenario -cne 'missing-decision' -and $ForClose) {
+        throw "Only a missing-decision case may be closed without merging: $url"
+    }
+    $label = $scenarioLabels[$payload.scenario]
     $label = $scenarioLabels[$payload.scenario]
     $labels = @($pull.labels | ForEach-Object { $_['name'] })
     if (($labels -join ' ') -cne $label) {
@@ -1147,7 +1168,7 @@ function Wait-ReleaseFixtureCheck {
         [double] $TimeoutSeconds = 600,
 
         [Parameter()]
-        [double] $PollSeconds = 20
+        [double] $PollSeconds = 30
     )
 
     $laneInfo = Get-ReleaseFixtureLane -Name ($Case['lane'] ?? 'Candidate')
@@ -1155,47 +1176,81 @@ function Wait-ReleaseFixtureCheck {
     if ($Case.label -cne '') {
         $expectedSuites = 2
     }
+    $branch = "release-fixture/$($Case.caseId)"
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
     $missing = @()
     do {
-        $checkPath = "$($laneInfo.Api)/commits/$($Case.head)/check-runs?per_page=100"
-        $response = Invoke-ReleaseFixtureRequest -Path $checkPath -Anonymous
-        $runs = $response['check_runs']
-        if ($runs -isnot [array] -or $response['total_count'] -ne $runs.Count -or $runs.Count -gt 100) {
-            throw "GitHub did not return a complete check run list for $($Case.head)."
+        # First find the completed Release-Test.yml runs of this exact pull request and head. Their suites are the only trusted suites.
+        $runsPath = "$($laneInfo.Api)/actions/workflows/$prWorkflowFile/runs?event=pull_request&head_sha=$($Case.head)&per_page=100"
+        $runsResponse = Invoke-ReleaseFixtureRequest -Path $runsPath -Anonymous
+        $workflowRuns = $runsResponse['workflow_runs']
+        if ($workflowRuns -isnot [array] -or $runsResponse['total_count'] -ne $workflowRuns.Count -or $workflowRuns.Count -gt 100) {
+            throw "GitHub did not return a complete $prWorkflowFile run list for $($Case.head)."
         }
-        $pending = $false
-        foreach ($run in $runs) {
-            if ($run['head_sha'] -cne $Case.head) {
-                throw "Fixture check '$($run['name'])' belongs to $($run['head_sha']), not the approved head $($Case.head)."
+        $running = $false
+        $trustedSuites = @()
+        foreach ($workflowRun in $workflowRuns) {
+            $numbers = @($workflowRun['pull_requests'] | ForEach-Object { $_['number'] })
+            if ($workflowRun['path'] -cne $prWorkflowPath -or $workflowRun['event'] -cne 'pull_request' -or
+                $workflowRun['head_sha'] -cne $Case.head -or $workflowRun['head_branch'] -cne $branch -or
+                $workflowRun['repository']?['id'] -ne $laneInfo.Id -or $workflowRun['head_repository']?['id'] -ne $laneInfo.Id -or
+                $Case.number -notin $numbers -or $null -eq $workflowRun['check_suite_id']) {
+                throw "Workflow run $($workflowRun['id']) is not a $prWorkflowFile run for pull request #$($Case.number) at $($Case.head)."
             }
-            if ($run['status'] -cne 'completed') {
-                $pending = $true
-            } elseif ($run['conclusion'] -cin $failedConclusions) {
-                throw "Fixture check '$($run['name'])' concluded $($run['conclusion']) for $($Case.head). See $($run['html_url'])"
-            } elseif ($run['conclusion'] -cnotin 'success', 'skipped', 'neutral') {
-                throw "Fixture check '$($run['name'])' has an unexpected conclusion for $($Case.head)."
-            }
-        }
-        # Each pull request event is one check suite. A suite counts only when it holds every required job with success.
-        $missing = @()
-        $complete = 0
-        $bySuite = @($runs | Where-Object { $_['app']['id'] -eq $actionsAppId } | Group-Object { $_['check_suite']['id'] })
-        foreach ($suite in $bySuite) {
-            $passed = @($suite.Group | Where-Object { $_['conclusion'] -ceq 'success' } | ForEach-Object { $_['name'] })
-            $absent = @($requiredChecks | Where-Object { $_ -cnotin $passed })
-            if ($absent.Count -eq 0) {
-                $complete++
+            if ($workflowRun['status'] -cne 'completed') {
+                $running = $true
+            } elseif ($workflowRun['conclusion'] -cne 'success') {
+                throw "Fixture workflow run $($workflowRun['id']) concluded $($workflowRun['conclusion']). See $($workflowRun['html_url'])"
             } else {
-                $missing += "suite $($suite.Name) lacks $($absent -join ', ')"
+                $trustedSuites += $workflowRun['check_suite_id']
             }
         }
-        if ($complete -lt $expectedSuites) {
-            $missing += "$complete of $expectedSuites complete suites"
-        } else {
-            $missing = @()
+        $missing = @()
+        if ($trustedSuites.Count -lt $expectedSuites) {
+            $missing = @("$($trustedSuites.Count) of $expectedSuites successful $prWorkflowFile runs")
         }
-        if (-not $pending -and $missing.Count -eq 0) {
+        if (-not $running -and $missing.Count -eq 0) {
+            # Then require the named jobs inside those trusted suites.
+            $checkPath = "$($laneInfo.Api)/commits/$($Case.head)/check-runs?per_page=100"
+            $response = Invoke-ReleaseFixtureRequest -Path $checkPath -Anonymous
+            $runs = $response['check_runs']
+            if ($runs -isnot [array] -or $response['total_count'] -ne $runs.Count -or $runs.Count -gt 100) {
+                throw "GitHub did not return a complete check run list for $($Case.head)."
+            }
+            $pending = $false
+            foreach ($run in $runs) {
+                if ($run['head_sha'] -cne $Case.head) {
+                    throw "Fixture check '$($run['name'])' belongs to $($run['head_sha']), not the approved head $($Case.head)."
+                }
+                if ($run['status'] -cne 'completed') {
+                    $pending = $true
+                } elseif ($run['conclusion'] -cin $failedConclusions) {
+                    throw "Fixture check '$($run['name'])' concluded $($run['conclusion']) for $($Case.head). See $($run['html_url'])"
+                } elseif ($run['conclusion'] -cnotin 'success', 'skipped', 'neutral') {
+                    throw "Fixture check '$($run['name'])' has an unexpected conclusion for $($Case.head)."
+                }
+            }
+            # A suite counts only when it is a trusted suite and holds every required job with success.
+            $complete = 0
+            $bySuite = @($runs | Where-Object { $_['app']['id'] -eq $actionsAppId -and $_['check_suite']['id'] -in $trustedSuites } |
+                    Group-Object { $_['check_suite']['id'] })
+            foreach ($suite in $bySuite) {
+                $passed = @($suite.Group | Where-Object { $_['conclusion'] -ceq 'success' } | ForEach-Object { $_['name'] })
+                $absent = @($requiredChecks | Where-Object { $_ -cnotin $passed })
+                if ($absent.Count -eq 0) {
+                    $complete++
+                } else {
+                    $missing += "suite $($suite.Name) lacks $($absent -join ', ')"
+                }
+            }
+            if ($complete -lt $expectedSuites) {
+                $missing += "$complete of $expectedSuites complete suites"
+            } else {
+                $missing = @()
+            }
+            $running = $pending
+        }
+        if (-not $running -and $missing.Count -eq 0) {
             return
         }
         if ($elapsed.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
@@ -1203,7 +1258,7 @@ function Wait-ReleaseFixtureCheck {
         }
     } while ($elapsed.Elapsed.TotalSeconds -lt $TimeoutSeconds)
     $detail = 'checks are still running'
-    if ($missing.Count -gt 0) {
+    if (-not $running -and $missing.Count -gt 0) {
         $detail = "required successful checks are missing: $($missing -join ', ')"
     }
     throw "Fixture checks for $($Case.head) did not pass in time: $detail. See $($Case.url)."
@@ -1237,7 +1292,7 @@ function Merge-ReleaseFixtureCase {
         [double] $TimeoutSeconds = 600,
 
         [Parameter()]
-        [double] $PollSeconds = 20
+        [double] $PollSeconds = 30
     )
 
     $laneInfo = Get-ReleaseFixtureLane -Name $Lane
@@ -1262,6 +1317,96 @@ function Merge-ReleaseFixtureCase {
         throw "The merged fixture pull request does not match the approved case, head, and base: $($case.url)"
     }
     $merged
+}
+
+function Close-ReleaseFixtureCase {
+    <#
+        .SYNOPSIS
+        Close an open missing-decision fixture pull request without merging it.
+
+        .DESCRIPTION
+        Validate the same case, head, base, scope, and labels as a merge first. Then send one request that only sets the state to closed.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*\z')]
+        [string] $PullRequest,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[0-9a-f]{40}\z')]
+        [string] $ExpectedHead
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name 'Candidate'
+    $case = Get-ReleaseFixtureOpenCase -PullRequest $PullRequest -ExpectedHead $ExpectedHead -ForClose
+    if (-not $PSCmdlet.ShouldProcess($case.url, 'Close without merging')) {
+        return
+    }
+    $result = Invoke-ReleaseFixtureRequest -Method PATCH -Path "$($laneInfo.Api)/pulls/$PullRequest" -TokenVariable $laneInfo.TokenVariable -Body @{
+        state = 'closed'
+    }
+    if ($result['state'] -cne 'closed' -or $result['merged'] -isnot [bool] -or $result['merged']) {
+        throw "GitHub did not close the fixture pull request without a merge: $($case.url)"
+    }
+    $case
+}
+
+function Invoke-ReleaseFixtureRun {
+    <#
+        .SYNOPSIS
+        Run one ordinary scenario: open the case, verify the open report, then merge it and verify the push report.
+
+        .DESCRIPTION
+        A missing-decision case has no merge. After the open report is verified, close only that validated pull request.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Scenario,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[0-9a-f]{40}\z')]
+        [string] $Candidate,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*-[1-9][0-9]*\z')]
+        [string] $CaseId,
+
+        # Receives one progress line for each completed step.
+        [Parameter()]
+        [scriptblock] $Progress = {},
+
+        [Parameter()]
+        [double] $TimeoutSeconds = 600,
+
+        [Parameter()]
+        [double] $PollSeconds = 30
+    )
+
+    if (-not $PSCmdlet.ShouldProcess("Fixture case $CaseId", "Run the $Scenario scenario")) {
+        return
+    }
+    $case = Start-ReleaseFixtureCase -Scenario $Scenario -Candidate $Candidate -CaseId $CaseId -Confirm:$false
+    Add-ReleaseFixtureLabel -Case $case -Confirm:$false
+    & $Progress "Opened fixture pull request [#$($case.number)]($($case.url)) at head $($case.head)."
+    $openReport = Wait-ReleaseFixtureReport -Case $case
+    & $Progress "Verified open report [$($openReport.run)]($($openReport.run))."
+
+    if ($case.scenario -ceq 'missing-decision') {
+        $null = Close-ReleaseFixtureCase -PullRequest ([string] $case.number) -ExpectedHead $case.head -Confirm:$false
+        & $Progress "Closed pull request #$($case.number) without merging."
+        return @{ case = $case; openReport = $openReport; merged = $null; pushReport = $null }
+    }
+
+    $merged = Merge-ReleaseFixtureCase -PullRequest ([string] $case.number) -ExpectedHead $case.head -Lane 'Candidate' `
+        -TimeoutSeconds $TimeoutSeconds -PollSeconds $PollSeconds -Confirm:$false
+    & $Progress "Checks passed and squash merged pull request #$($case.number) as $($merged.source)."
+    $pushReport = Wait-ReleaseFixtureReport -Case $merged
+    & $Progress "Verified push report [$($pushReport.run)]($($pushReport.run))."
+    @{ case = $case; openReport = $openReport; merged = $merged; pushReport = $pushReport }
 }
 
 function Invoke-ReleaseFixtureLegacy {
@@ -1299,7 +1444,7 @@ function Invoke-ReleaseFixtureLegacy {
         [double] $TimeoutSeconds = 600,
 
         [Parameter()]
-        [double] $PollSeconds = 20
+        [double] $PollSeconds = 30
     )
 
     if (($LegacyPullRequest -ceq '') -ne ($LegacyHead -ceq '')) {
@@ -1383,7 +1528,7 @@ function Invoke-ReleaseFixturePair {
         [double] $TimeoutSeconds = 600,
 
         [Parameter()]
-        [double] $PollSeconds = 20
+        [double] $PollSeconds = 30
     )
 
     if ($LegacyPullRequest -ceq '' -and $LegacyHead -cne '') {
@@ -1424,6 +1569,8 @@ function Invoke-ReleaseFixturePair {
 
 Export-ModuleMember -Function @(
     'Get-ReleaseFixtureOpenCase'
+    'Close-ReleaseFixtureCase'
+    'Invoke-ReleaseFixtureRun'
     'Wait-ReleaseFixtureCheck'
     'Merge-ReleaseFixtureCase'
     'Invoke-ReleaseFixturePair'

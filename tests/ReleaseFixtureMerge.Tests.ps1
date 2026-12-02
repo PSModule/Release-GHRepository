@@ -44,6 +44,41 @@ BeforeAll {
         }
     }
 
+    function New-TestWorkflowRun {
+        <#
+            .SYNOPSIS
+            Create a pull request workflow run for the exact test case.
+        #>
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'In-memory.')]
+        [OutputType([hashtable])]
+        param(
+            [Parameter(Mandatory)]
+            [int] $Suite,
+
+            [Parameter()]
+            [string] $Status = 'completed',
+
+            [Parameter()]
+            [AllowNull()]
+            [string] $Conclusion = 'success'
+        )
+
+        @{
+            id              = 1000 + $Suite
+            path            = '.github/workflows/Release-Test.yml'
+            event           = 'pull_request'
+            head_sha        = $script:head
+            head_branch     = 'release-fixture/123-1'
+            status          = $Status
+            conclusion      = $Conclusion
+            check_suite_id  = $Suite
+            html_url        = "$script:fixtureUrl/actions/runs/$(1000 + $Suite)"
+            repository      = @{ id = 1477027955 }
+            head_repository = @{ id = 1477027955 }
+            pull_requests   = @(@{ number = 6 })
+        }
+    }
+
     function New-TestCheckSet {
         <#
             .SYNOPSIS
@@ -71,6 +106,7 @@ Describe 'Deterministic fixture merge' {
         $script:repo = @{
             main    = $script:mainSha
             checks  = @(New-TestCheckSet -Suite 1, 2)
+            runs    = @((New-TestWorkflowRun -Suite 1), (New-TestWorkflowRun -Suite 2))
             pull    = @{
                 state   = 'open'
                 merged  = $false
@@ -88,6 +124,7 @@ Describe 'Deterministic fixture merge' {
             }
             payload = @{ scenario = 'one-step'; candidate = $script:baseline }
             merge   = @{ merged = $true; sha = $script:squash }
+            close   = @{ state = 'closed'; merged = $false }
         }
 
         Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
@@ -100,6 +137,9 @@ Describe 'Deterministic fixture merge' {
             switch -Regex ("$effectiveMethod $rest") {
                 '\AGET /pulls/6\z' { return $state.pull }
                 '\AGET /git/ref/heads/main\z' { return @{ object = @{ type = 'commit'; sha = $state.main } } }
+                '\AGET /actions/workflows/Release-Test\.yml/runs\?event=pull_request&head_sha=[0-9a-f]{40}&per_page=100\z' {
+                    return @{ total_count = $state.runs.Count; workflow_runs = @($state.runs) }
+                }
                 '\AGET /commits/(?<sha>[0-9a-f]{40})/check-runs\?per_page=100\z' {
                     return @{ total_count = $state.checks.Count; check_runs = @($state.checks) }
                 }
@@ -122,6 +162,10 @@ Describe 'Deterministic fixture merge' {
                     $state.pull.merged = $true
                     $state.pull.merge_commit_sha = $script:squash
                     return $state.merge
+                }
+                '\APATCH /pulls/6\z' {
+                    $state.pull.state = 'closed'
+                    return @{ state = $state.close.state; merged = $state.close.merged }
                 }
                 default { throw "Unexpected request: $effectiveMethod $Path" }
             }
@@ -164,7 +208,9 @@ Describe 'Deterministic fixture merge' {
 
     Describe 'Wait-ReleaseFixtureCheck' {
         BeforeEach {
-            $script:case = @{ lane = 'Legacy'; head = $script:head; url = "$script:fixtureUrl/pull/6"; label = 'release:patch' }
+            $script:case = @{
+                lane = 'Legacy'; head = $script:head; url = "$script:fixtureUrl/pull/6"; label = 'release:patch'; number = 6; caseId = '123-1'
+            }
         }
 
         It 'passes when both pull request events passed every required check' {
@@ -222,6 +268,125 @@ Describe 'Deterministic fixture merge' {
             $script:repo.checks = @(New-TestCheckSet -Suite 1, 2)
             $script:repo.checks[0].app.id = 99
             { Wait-ReleaseFixtureCheck -Case $script:case -TimeoutSeconds 0.2 -PollSeconds 0.05 } | Should -Throw '*missing*'
+        }
+
+        It 'does not count same-named jobs in a suite of an unrelated workflow' {
+            $script:repo.checks = @(New-TestCheckSet -Suite 1, 2, 3)
+            $script:repo.runs = @(New-TestWorkflowRun -Suite 1)
+            $wait = @{ Case = $script:case; TimeoutSeconds = 0.2; PollSeconds = 0.05 }
+            { Wait-ReleaseFixtureCheck @wait } | Should -Throw '*1 of 2 successful Release-Test.yml runs*'
+        }
+
+        It 'does not count a trusted suite that lacks a required job' {
+            $script:repo.checks = @(New-TestCheckSet -Suite 1) + (New-TestCheck -Name 'Test the exact commit' -Suite 2)
+            { Wait-ReleaseFixtureCheck -Case $script:case -TimeoutSeconds 0.2 -PollSeconds 0.05 } | Should -Throw '*suite 2 lacks Select the case*'
+        }
+
+        It 'reads only the exact workflow runs, and reads check runs only after they pass' {
+            Wait-ReleaseFixtureCheck -Case $script:case -TimeoutSeconds 1 -PollSeconds 0
+            $reads = @($script:calls | Where-Object Anonymous)
+            $runsPath = "$script:fixtureApi/actions/workflows/Release-Test.yml/runs?event=pull_request&head_sha=$script:head&per_page=100"
+            $reads.Path | Should -Contain $runsPath
+            $reads[-1].Path | Should -BeLike '*/check-runs?per_page=100'
+        }
+
+        It 'waits on a running workflow run without reading check runs' {
+            $script:repo.runs = @((New-TestWorkflowRun -Suite 1), (New-TestWorkflowRun -Suite 2 -Status 'in_progress' -Conclusion $null))
+            { Wait-ReleaseFixtureCheck -Case $script:case -TimeoutSeconds 0.2 -PollSeconds 0.05 } | Should -Throw '*still running*'
+            @($script:calls | Where-Object Path -Like '*/check-runs*').Count | Should -Be 0
+        }
+
+        It 'fails at once on a failed workflow run' {
+            $script:repo.runs = @((New-TestWorkflowRun -Suite 1), (New-TestWorkflowRun -Suite 2 -Conclusion 'failure'))
+            { Wait-ReleaseFixtureCheck -Case $script:case -TimeoutSeconds 60 -PollSeconds 0 } | Should -Throw '*workflow run 1002 concluded failure*'
+        }
+
+        It 'rejects a workflow run that is not bound to <Name>' -ForEach @(
+            @{ Name = 'the workflow file'; Setup = { $script:repo.runs[0].path = '.github/workflows/Other.yml' } }
+            @{ Name = 'the event'; Setup = { $script:repo.runs[0].event = 'push' } }
+            @{ Name = 'the head'; Setup = { $script:repo.runs[0].head_sha = '1' * 40 } }
+            @{ Name = 'the branch'; Setup = { $script:repo.runs[0].head_branch = 'release-fixture/9-9' } }
+            @{ Name = 'the repository'; Setup = { $script:repo.runs[0].repository.id = 1 } }
+            @{ Name = 'the head repository'; Setup = { $script:repo.runs[0].head_repository.id = 1 } }
+            @{ Name = 'the pull request'; Setup = { $script:repo.runs[0].pull_requests = @(@{ number = 7 }) } }
+        ) {
+            & $Setup
+            $wait = @{ Case = $script:case; TimeoutSeconds = 1; PollSeconds = 0 }
+            { Wait-ReleaseFixtureCheck @wait } | Should -Throw '*not a Release-Test.yml run for pull request #6*'
+        }
+    }
+
+    Describe 'Close-ReleaseFixtureCase' {
+        BeforeEach {
+            $script:repo.payload.scenario = 'missing-decision'
+            $script:repo.pull.labels = @()
+        }
+
+        It 'closes only the validated missing-decision pull request without merging' {
+            $closed = Close-ReleaseFixtureCase -PullRequest 6 -ExpectedHead $script:head -Confirm:$false
+            $closed.scenario | Should -BeExactly 'missing-decision'
+            $writes = @($script:calls | Where-Object Method -NE 'GET')
+            $writes.Count | Should -Be 1
+            $writes[0].Method | Should -BeExactly 'PATCH'
+            $writes[0].Path | Should -BeExactly "$script:fixtureApi/pulls/6"
+            $writes[0].Body.Keys | Should -BeExactly 'state'
+            $writes[0].Body.state | Should -BeExactly 'closed'
+        }
+
+        It 'refuses <Name> without a write' -ForEach @(
+            @{ Name = 'a stale head'; Setup = { $script:repo.pull.head.sha = '1' * 40 }; Error = '*not the approved head*' }
+            @{ Name = 'another scenario'; Setup = { $script:repo.payload.scenario = 'preview' }; Error = '*Only a missing-decision*' }
+            @{ Name = 'a merged pull request'; Setup = { $script:repo.pull.merged = $true }; Error = '*not open*' }
+        ) {
+            & $Setup
+            { Close-ReleaseFixtureCase -PullRequest 6 -ExpectedHead $script:head -Confirm:$false } | Should -Throw $Error
+            @($script:calls | Where-Object Method -NE 'GET').Count | Should -Be 0
+        }
+
+        It 'fails when GitHub reports a merge' {
+            $script:repo.close = @{ state = 'closed'; merged = $true }
+            { Close-ReleaseFixtureCase -PullRequest 6 -ExpectedHead $script:head -Confirm:$false } | Should -Throw '*without a merge*'
+        }
+    }
+
+    Describe 'Invoke-ReleaseFixtureRun' {
+        BeforeEach {
+            $script:order = @()
+            $script:open = @{
+                number = 6; url = 'u'; caseId = '123-1'; scenario = 'one-step'; head = $script:head; candidate = 'c'; event = 'pull_request'
+            }
+            Mock Start-ReleaseFixtureCase -ModuleName ReleaseFixture { $script:order += 'start'; $script:open }
+            Mock Add-ReleaseFixtureLabel -ModuleName ReleaseFixture { $script:order += 'label' }
+            Mock Wait-ReleaseFixtureReport -ModuleName ReleaseFixture {
+                $script:order += "report:$($Case.event)"
+                @{ run = 'https://github.com/PSModule/Release-GHRepository-Test/actions/runs/1'; tag = $null }
+            }
+            Mock Merge-ReleaseFixtureCase -ModuleName ReleaseFixture { $script:order += 'merge'; @{ number = 6; event = 'push'; source = 'sq' } }
+            Mock Close-ReleaseFixtureCase -ModuleName ReleaseFixture { $script:order += 'close' }
+        }
+
+        It 'opens, verifies the open report, merges the exact head, and verifies the push report' {
+            $run = Invoke-ReleaseFixtureRun -Scenario one-step -Candidate ('a' * 40) -CaseId '123-1' -Confirm:$false
+            $script:order -join ',' | Should -BeExactly 'start,label,report:pull_request,merge,report:push'
+            Should -Invoke Merge-ReleaseFixtureCase -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
+                $PullRequest -ceq '6' -and $ExpectedHead -ceq $script:head -and $Lane -ceq 'Candidate'
+            }
+            Should -Invoke Close-ReleaseFixtureCase -ModuleName ReleaseFixture -Times 0 -Exactly
+            $run.merged.source | Should -BeExactly 'sq'
+        }
+
+        It 'closes without merging for missing-decision after the open report' {
+            $script:open.scenario = 'missing-decision'
+            $run = Invoke-ReleaseFixtureRun -Scenario missing-decision -Candidate ('a' * 40) -CaseId '123-1' -Confirm:$false
+            $script:order -join ',' | Should -BeExactly 'start,label,report:pull_request,close'
+            Should -Invoke Merge-ReleaseFixtureCase -ModuleName ReleaseFixture -Times 0 -Exactly
+            $run.merged | Should -BeNullOrEmpty
+        }
+
+        It 'does not merge when the open report is missing' {
+            Mock Wait-ReleaseFixtureReport -ModuleName ReleaseFixture { throw 'No matching pull_request report' }
+            { Invoke-ReleaseFixtureRun -Scenario one-step -Candidate ('a' * 40) -CaseId '123-1' -Confirm:$false } | Should -Throw '*No matching*'
+            Should -Invoke Merge-ReleaseFixtureCase -ModuleName ReleaseFixture -Times 0 -Exactly
         }
     }
 
@@ -330,6 +495,31 @@ Describe 'Deterministic fixture merge' {
                 $CaseId -ceq '123-3' -and $LegacyPullRequest -ceq '6' -and $LegacyHead -ceq ('0' * 40)
             }
             Get-Content -LiteralPath $script:summary -Raw | Should -Match 'legacy_pr=6'
+        }
+
+        It 'runs one scenario with the run and attempt as the case ID and writes the summary' {
+            $result = @{
+                case       = @{ caseId = '123-2'; scenario = 'one-step'; candidate = 'c' }
+                merged     = @{ source = 'sq' }
+                pushReport = @{ tag = 'v0.0.1' }
+            }
+            Mock Invoke-ReleaseFixtureRun -MockWith { $result }.GetNewClosure()
+            $previous = @{}
+            try {
+                foreach ($name in $script:dispatch.Keys) {
+                    $previous[$name] = [Environment]::GetEnvironmentVariable($name)
+                    [Environment]::SetEnvironmentVariable($name, $script:dispatch[$name])
+                }
+                & $script:driver -Mode Run -Scenario one-step -Candidate ('a' * 40) -Confirm:$false
+            } finally {
+                foreach ($name in $previous.Keys) {
+                    [Environment]::SetEnvironmentVariable($name, $previous[$name])
+                }
+            }
+            Should -Invoke Invoke-ReleaseFixtureRun -Times 1 -Exactly -ParameterFilter {
+                $CaseId -ceq '123-2' -and $Scenario -ceq 'one-step' -and $Candidate -ceq ('a' * 40)
+            }
+            Get-Content -LiteralPath $script:summary -Raw | Should -Match 'Tag: v0.0.1'
         }
 
         It 'writes the full summary and then fails on a mismatch' {
@@ -461,14 +651,32 @@ Describe 'Deterministic fixture merge' {
     }
 }
 
+BeforeDiscovery {
+    $script:runsBase = '/repos/PSModule/Release-GHRepository-Test/actions/workflows'
+}
+
 Describe 'Anonymous check run reads' {
     It 'refuses <Name>' -ForEach @(
         @{ Name = 'another path'; Method = 'GET'; Path = '/repos/PSModule/Release-GHRepository-Test/pulls/6' }
         @{ Name = 'another repository'; Method = 'GET'; Path = "/repos/PSModule/Other/commits/$('a' * 40)/check-runs?per_page=100" }
         @{ Name = 'a write'; Method = 'PUT'; Path = "/repos/PSModule/Release-GHRepository-Test/commits/$('a' * 40)/check-runs?per_page=100" }
+        @{ Name = 'a patch'; Method = 'PATCH'; Path = "$script:runsBase/Release-Test.yml/runs?event=pull_request&head_sha=$('a' * 40)" }
+        @{ Name = 'another workflow'; Method = 'GET'; Path = "$script:runsBase/Legacy-Release-Test.yml/runs?head_sha=$('a' * 40)" }
     ) {
         InModuleScope ReleaseFixture -Parameters @{ Method = $Method; Path = $Path } {
-            { Invoke-ReleaseFixtureRequest -Method $Method -Path $Path -Anonymous } | Should -Throw '*anonymous request may only read*'
+            $call = {
+                Invoke-ReleaseFixtureRequest -Method $Method -Path $Path -Anonymous
+            }
+            $call | Should -Throw '*anonymous request may only read*'
+        }
+    }
+
+    It 'stops after the per-process budget' {
+        InModuleScope ReleaseFixture {
+            $script:anonymousRequests = $anonymousLimit
+            $path = "/repos/PSModule/Release-GHRepository-Test/commits/$('a' * 40)/check-runs?per_page=100"
+            { Invoke-ReleaseFixtureRequest -Path $path -Anonymous } | Should -Throw '*budget*'
+            $script:anonymousRequests = 0
         }
     }
 }
