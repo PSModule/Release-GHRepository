@@ -1,0 +1,12 @@
+{
+  "schema": 2,
+  "scenarios": {
+    "preview": "release:patch",
+    "staged": "release:patch",
+    "one-step": "release:patch",
+    "configured-default": "",
+    "missing-decision": "",
+    "skip": "release:skip",
+    "ci-failure": "release:patch"
+  }
+}

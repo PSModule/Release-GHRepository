@@ -13,3 +13,6 @@
 *.png binary
 *.dll binary
 *.so  binary
+
+# Fixture seed files must keep the exact bytes of the fixture blobs.
+fixtures/release-fixture/seed/** -text

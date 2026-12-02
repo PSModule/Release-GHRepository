@@ -28,6 +28,8 @@ jobs:
         uses: super-linter/super-linter@4ce20838b8ab83717e78138c5b3a1407148e0918 # v8.7.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          # The fixture seed is an exact copy of fixture files. Linting must not require changes to it.
+          FILTER_REGEX_EXCLUDE: .*/fixtures/release-fixture/seed/.*
           VALIDATE_BIOME_FORMAT: false
           VALIDATE_JSCPD: false
           VALIDATE_JSON_PRETTIER: false
