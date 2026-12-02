@@ -20,6 +20,8 @@ outputs. If producer `main` does not declare them, select a compatible pull requ
 3. After the squash merge, dispatch again with `fixture_pr`. The driver uses a read-only token and links the final run for the exact
    squash commit. It checks the bot's verification and oracle results, not the overall workflow status.
 
+Limit: Fixture Test still needs these manual steps. It does not merge, so an independent person must approve and squash merge, and then dispatch again with `fixture_pr`. The automated merge exists only in Fixture Pair Test (`run-pair` and `run-legacy`), for the `one-step` `release:patch` pair. Fixture Test needs separate work to get the same automation.
+
 The `staged`, `one-step`, and `configured-default` push reports must include a stable tag. All other reports must use `tag: null`.
 
 Finish or close the open fixture pull request before you start another case. If you merge it, verify its push report before you start
@@ -67,7 +69,9 @@ For each lane, the driver does these steps:
 1. It opens the fixture pull request for the exact case. For the candidate lane, the producer SHA comes from the explicit
    `candidate_pr` number (an open pull request from this repository).
 2. It waits up to the timeout for the `Select the case and record the inventory` and `Test the exact commit` checks on the
-   exact head. The checks must belong to the Actions app and must succeed.
+   exact head. The read is unauthenticated, GET-only, and limited to the public check runs of that one fixture commit. The driver
+   checks that every check run has the exact head SHA. It groups the required jobs by check suite (one suite for each pull request
+   event). A suite counts only if it has both jobs, from the Actions app, with success. A labeled case needs two such suites.
 3. It squash merges with the merge API bound to the exact head SHA. GitHub rejects the call if the head changed.
 4. It verifies the squash (one parent, one added case file) and the bot report, oracle, and inventory.
 
@@ -84,13 +88,21 @@ One-time prerequisites (an organization owner must do these; no workflow can):
 
 - Replace the inherited GitHub Flow ruleset (ID `19735208`) for `Release-GHRepository-Test` only. Use equivalent protection with the
   Shelly App (App ID `4528702`) as a bypass actor for pull requests only.
-- Give the Shelly App the `Checks: read` permission. The job requests `permission-checks: read`.
+
+The Shelly App needs no `Checks` permission. Do not add it. The unauthenticated read has the GitHub limit of 60 requests each hour for each runner IP address. The driver polls every 20 seconds, so one wait of ten minutes uses about 30 requests. If GitHub refuses the read, the job fails.
+
+### Get the before result first (`run-legacy`)
+
+`run-legacy` needs no candidate input. It opens a new legacy case, or resumes the open legacy pull request when you set `legacy_pr` and `legacy_head` together. It waits for the checks, squash merges with the head-bound merge, and verifies the bot report and the tag `v0.0.1`. It uses the same code as `run-pair` and needs the same token and prerequisites.
+
+To finish the pair later, run `run-pair` with `candidate_pr` and `legacy_pr` only (no `legacy_head`). The driver verifies the merged legacy case with the same exact checks (head, one-file squash, report, tag, release target, and unchanged fixture `main`). It does not merge the legacy case again. A merged case with a different state fails the job.
 
 Step-by-step modes remain available when the steps below are selected.
 
 | Step | Inputs | Result |
 | --- | --- | --- |
-| `run-pair` | `candidate_pr`; optional `legacy_pr` and `legacy_head` | Runs both lanes, merges, verifies, and compares. |
+| `run-pair` | `candidate_pr`; optional `legacy_pr` with `legacy_head` (resume an open case) or alone (continue from a merged case) | Runs both lanes, merges, verifies, and compares. |
+| `run-legacy` | Optional `legacy_pr` with `legacy_head` | Finishes only the legacy lane. |
 | `start-legacy` | None | Opens the legacy pull request and adds `release:patch`. |
 | `start-candidate` | `candidate_pr` (open producer pull request), `legacy_pr` | Checks the legacy evidence, then opens the candidate pull request on the legacy squash. |
 | `compare` | `legacy_pr`, `candidate_fixture_pr` | Verifies both cases and compares them. |

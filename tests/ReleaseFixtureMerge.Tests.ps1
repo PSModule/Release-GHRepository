@@ -38,6 +38,7 @@ BeforeAll {
             status      = $Status
             conclusion  = $Conclusion
             html_url    = "$script:fixtureUrl/actions/runs/1/job/$Suite"
+            head_sha    = $script:head
             app         = @{ id = 15368 }
             check_suite = @{ id = $Suite }
         }
@@ -91,7 +92,9 @@ Describe 'Deterministic fixture merge' {
 
         Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
             $effectiveMethod = $Method ?? 'GET'
-            $script:calls += [pscustomobject] @{ Method = $effectiveMethod; Path = $Path; Token = $TokenVariable; Body = $Body }
+            $script:calls += [pscustomobject] @{
+                Method = $effectiveMethod; Path = $Path; Token = $TokenVariable; Body = $Body; Anonymous = [bool] $Anonymous
+            }
             $state = $script:repo
             $rest = $Path.Substring($script:fixtureApi.Length)
             switch -Regex ("$effectiveMethod $rest") {
@@ -185,12 +188,34 @@ Describe 'Deterministic fixture merge' {
 
         It 'times out on a missing event' {
             $script:repo.checks = @(New-TestCheckSet -Suite 1)
-            { Wait-ReleaseFixtureCheck -Case $script:case -TimeoutSeconds 0.2 -PollSeconds 0.05 } | Should -Throw '*missing*(1 of 2)*'
+            { Wait-ReleaseFixtureCheck -Case $script:case -TimeoutSeconds 0.2 -PollSeconds 0.05 } | Should -Throw '*1 of 2 complete suites*'
         }
 
         It 'times out on a running check' {
             $script:repo.checks = @(New-TestCheckSet -Suite 1, 2) + (New-TestCheck -Name 'Extra' -Suite 2 -Status 'in_progress' -Conclusion $null)
             { Wait-ReleaseFixtureCheck -Case $script:case -TimeoutSeconds 0.2 -PollSeconds 0.05 } | Should -Throw '*still running*'
+        }
+
+        It 'reads check runs without credentials' {
+            Wait-ReleaseFixtureCheck -Case $script:case -TimeoutSeconds 1 -PollSeconds 0
+            $reads = @($script:calls | Where-Object Path -Like '*/check-runs*')
+            $reads.Count | Should -BeGreaterThan 0
+            $reads.Anonymous | Should -Not -Contain $false
+        }
+
+        It 'rejects a check run for another head' {
+            $script:repo.checks[0].head_sha = '1' * 40
+            { Wait-ReleaseFixtureCheck -Case $script:case -TimeoutSeconds 1 -PollSeconds 0 } | Should -Throw '*not the approved head*'
+        }
+
+        It 'needs every required job in the same suite' {
+            $script:repo.checks = @(
+                New-TestCheck -Name 'Select the case and record the inventory' -Suite 1
+                New-TestCheck -Name 'Test the exact commit' -Suite 2
+                New-TestCheck -Name 'Select the case and record the inventory' -Suite 3
+                New-TestCheck -Name 'Test the exact commit' -Suite 4
+            )
+            { Wait-ReleaseFixtureCheck -Case $script:case -TimeoutSeconds 0.2 -PollSeconds 0.05 } | Should -Throw '*lacks Test the exact commit*'
         }
 
         It 'does not accept a success from another app' {
@@ -286,6 +311,27 @@ Describe 'Deterministic fixture merge' {
             Get-Content -LiteralPath $script:summary -Raw | Should -Match 'Baseline-first pair comparison'
         }
 
+        It 'runs only the legacy lane for RunLegacy and points to run-pair' {
+            $evidence = @{ case = @{ number = 6; url = 'u'; source = 's' }; report = @{ tag = 'v0.0.1' } }
+            Mock Invoke-ReleaseFixtureLegacy -MockWith { $evidence }.GetNewClosure()
+            $previous = @{}
+            try {
+                foreach ($name in $script:dispatch.Keys) {
+                    $previous[$name] = [Environment]::GetEnvironmentVariable($name)
+                    [Environment]::SetEnvironmentVariable($name, $script:dispatch[$name])
+                }
+                & $script:driver -Mode RunLegacy -LegacyPullRequest 6 -LegacyHead ('0' * 40) -Confirm:$false
+            } finally {
+                foreach ($name in $previous.Keys) {
+                    [Environment]::SetEnvironmentVariable($name, $previous[$name])
+                }
+            }
+            Should -Invoke Invoke-ReleaseFixtureLegacy -Times 1 -Exactly -ParameterFilter {
+                $CaseId -ceq '123-3' -and $LegacyPullRequest -ceq '6' -and $LegacyHead -ceq ('0' * 40)
+            }
+            Get-Content -LiteralPath $script:summary -Raw | Should -Match 'legacy_pr=6'
+        }
+
         It 'writes the full summary and then fails on a mismatch' {
             $result = & $script:pair $false
             Mock Invoke-ReleaseFixturePair -MockWith { $result }.GetNewClosure()
@@ -332,7 +378,10 @@ Describe 'Deterministic fixture merge' {
                 $script:order += 'wait-report'
                 @{ run = 'https://example.test/run'; tag = 'v0.0.1' }
             }
-            Mock Get-ReleaseFixtureLegacyEvidence -ModuleName ReleaseFixture { $script:order += "legacy-evidence $PullRequest" }
+            Mock Get-ReleaseFixtureLegacyEvidence -ModuleName ReleaseFixture {
+                $script:order += "legacy-evidence $PullRequest"
+                @{ case = @{ number = 6; source = 's' * 40; url = 'u' }; report = @{ tag = 'v0.0.1'; run = 'r' } }
+            }
             Mock Start-ReleaseFixturePairCandidate -ModuleName ReleaseFixture {
                 $script:order += "start-candidate $LegacyPullRequest $Candidate $CaseId"
                 @{ number = 9; url = 'u'; head = 'e' * 40; label = 'release:patch' }
@@ -363,11 +412,29 @@ Describe 'Deterministic fixture merge' {
             Should -Invoke Start-ReleaseFixtureLegacyCase -ModuleName ReleaseFixture -Times 0 -Exactly
         }
 
-        It 'refuses a resume that has only one of the pull request and the head' {
-            { Invoke-ReleaseFixturePair -Candidate ('a' * 40) -LegacyCaseId '5-1' -CandidateCaseId '5-2' -LegacyPullRequest 6 -Confirm:$false } |
-                Should -Throw '*both*'
+        It 'refuses a legacy head without its pull request' {
+            { Invoke-ReleaseFixturePair -Candidate ('a' * 40) -LegacyCaseId '5-1' -CandidateCaseId '5-2' -LegacyHead ('0' * 40) -Confirm:$false } |
+                Should -Throw '*needs the legacy pull request*'
         }
 
+        It 'continues from a verified merged legacy pull request without another merge' {
+            $null = Invoke-ReleaseFixturePair -Candidate ('a' * 40) -LegacyCaseId '5-1' -CandidateCaseId '5-2' -LegacyPullRequest 6 -Confirm:$false
+            $script:order | Should -Be @(
+                'legacy-evidence 6', "start-candidate 6 $('a' * 40) 5-2", 'label', 'wait-report', "merge Candidate 9 $('e' * 40)", 'pair 6 9'
+            )
+            Should -Invoke Merge-ReleaseFixtureCase -ModuleName ReleaseFixture -Times 1 -Exactly
+            Should -Invoke Start-ReleaseFixtureLegacyCase -ModuleName ReleaseFixture -Times 0 -Exactly
+        }
+
+        It 'runs only the legacy lane without a candidate' {
+            $result = Invoke-ReleaseFixtureLegacy -CaseId '5-1' -Confirm:$false
+            $result.report.tag | Should -BeExactly 'v0.0.1'
+            $script:order | Should -Be @('start-legacy 5-1', 'label', "merge Legacy 6 $('b' * 40)", 'wait-report', 'legacy-evidence 6')
+        }
+
+        It 'refuses a legacy resume that has only one of the pull request and the head' {
+            { Invoke-ReleaseFixtureLegacy -CaseId '5-1' -LegacyPullRequest 6 -Confirm:$false } | Should -Throw '*both*'
+        }
         It 'refuses a resumed pull request with another scenario' {
             Mock Get-ReleaseFixtureOpenCase -ModuleName ReleaseFixture {
                 @{ number = 6; url = 'u'; scenario = 'preview'; candidate = '750abed0ecab02394554b610dc3aa191e75e3248' }
@@ -390,6 +457,18 @@ Describe 'Deterministic fixture merge' {
             { Invoke-ReleaseFixturePair @script:resume } |
                 Should -Throw '*also open*'
             Should -Invoke Merge-ReleaseFixtureCase -ModuleName ReleaseFixture -Times 0 -Exactly
+        }
+    }
+}
+
+Describe 'Anonymous check run reads' {
+    It 'refuses <Name>' -ForEach @(
+        @{ Name = 'another path'; Method = 'GET'; Path = '/repos/PSModule/Release-GHRepository-Test/pulls/6' }
+        @{ Name = 'another repository'; Method = 'GET'; Path = "/repos/PSModule/Other/commits/$('a' * 40)/check-runs?per_page=100" }
+        @{ Name = 'a write'; Method = 'PUT'; Path = "/repos/PSModule/Release-GHRepository-Test/commits/$('a' * 40)/check-runs?per_page=100" }
+    ) {
+        InModuleScope ReleaseFixture -Parameters @{ Method = $Method; Path = $Path } {
+            { Invoke-ReleaseFixtureRequest -Method $Method -Path $Path -Anonymous } | Should -Throw '*anonymous request may only read*'
         }
     }
 }

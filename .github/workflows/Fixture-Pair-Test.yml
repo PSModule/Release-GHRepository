@@ -5,11 +5,12 @@ on:
     # checkov:skip=CKV_GHA_7:Validated inputs select pull requests. This workflow does not build or publish a producer artifact.
     inputs:
       step:
-        description: Pair step (run-pair does everything; the others are manual steps for the same pair)
+        description: Pair step (run-pair does everything; run-legacy finishes only the before result; the others are manual steps for the same pair)
         type: choice
         default: run-pair
         options:
           - run-pair
+          - run-legacy
           - start-legacy
           - start-candidate
           - compare
@@ -17,10 +18,10 @@ on:
         description: Open producer pull request number to test (run-pair and start-candidate)
         type: string
       legacy_pr:
-        description: Legacy fixture pull request number (open for run-pair resume; merged for start-candidate and compare)
+        description: Legacy fixture pull request number (open for resume with legacy_head; merged for run-pair, start-candidate, and compare)
         type: string
       legacy_head:
-        description: Exact head SHA of the open legacy fixture pull request (run-pair resume only, with legacy_pr)
+        description: Exact head SHA of the open legacy fixture pull request (run-pair and run-legacy resume only, with legacy_pr)
         type: string
       candidate_fixture_pr:
         description: Merged candidate fixture pull request number (compare only)
@@ -64,10 +65,10 @@ jobs:
           if ($env:CANDIDATE_PR -cnotmatch '\A[1-9][0-9]*\z' -or $env:CANDIDATE_FIXTURE_PR) {
               throw 'Supply the producer pull request number. Do not supply a candidate fixture pull request number.'
           }
-          if ([bool] $env:LEGACY_PR -ne [bool] $env:LEGACY_HEAD) {
-              throw 'To resume, supply both the legacy pull request number and its exact head SHA. Otherwise supply neither.'
+          if ($env:LEGACY_HEAD -and -not $env:LEGACY_PR) {
+              throw 'A legacy head SHA needs the legacy pull request number.'
           }
-          if ($env:LEGACY_PR -and ($env:LEGACY_PR -cnotmatch '\A[1-9][0-9]*\z' -or $env:LEGACY_HEAD -cnotmatch '\A[0-9a-f]{40}\z')) {
+          if ($env:LEGACY_PR -cnotmatch '\A(?:[1-9][0-9]*)?\z' -or $env:LEGACY_HEAD -cnotmatch '\A(?:[0-9a-f]{40})?\z') {
               throw 'The legacy pull request must be a number and the head must be a full lowercase SHA.'
           }
 
@@ -94,7 +95,6 @@ jobs:
           repositories: Release-GHRepository-Test
           permission-contents: write
           permission-pull-requests: write
-          permission-checks: read
 
       - name: Open, test, merge, and verify both cases, then compare them
         env:
@@ -103,6 +103,61 @@ jobs:
           LEGACY_PR: ${{ inputs.legacy_pr }}
           LEGACY_HEAD: ${{ inputs.legacy_head }}
         run: ./.github/scripts/Invoke-ReleaseFixture.ps1 -Mode RunPair -Candidate $env:CANDIDATE_SHA -LegacyPullRequest $env:LEGACY_PR -LegacyHead $env:LEGACY_HEAD
+  RunLegacy:
+    name: Finish the legacy baseline without a candidate
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'PSModule/Release-GHRepository' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.step == 'run-legacy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Confirm the exact repository, ref, and inputs
+        env:
+          CANDIDATE_PR: ${{ inputs.candidate_pr }}
+          LEGACY_PR: ${{ inputs.legacy_pr }}
+          LEGACY_HEAD: ${{ inputs.legacy_head }}
+          CANDIDATE_FIXTURE_PR: ${{ inputs.candidate_fixture_pr }}
+        run: |
+          if ($env:GITHUB_REPOSITORY -cne 'PSModule/Release-GHRepository' -or $env:GITHUB_REF -cne 'refs/heads/main') {
+              throw 'This workflow can run only on PSModule/Release-GHRepository main.'
+          }
+          if ($env:CANDIDATE_PR -or $env:CANDIDATE_FIXTURE_PR) {
+              throw 'The run-legacy step takes no candidate input.'
+          }
+          if ([bool] $env:LEGACY_PR -ne [bool] $env:LEGACY_HEAD) {
+              throw 'To resume, supply both the open legacy pull request number and its exact head SHA. Otherwise supply neither.'
+          }
+          if ($env:LEGACY_PR -and ($env:LEGACY_PR -cnotmatch '\A[1-9][0-9]*\z' -or $env:LEGACY_HEAD -cnotmatch '\A[0-9a-f]{40}\z')) {
+              throw 'The legacy pull request must be a number and the head must be a full lowercase SHA.'
+          }
+
+      - name: Check out the trusted workflow commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Mint a fixture write token
+        id: fixture-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SHELLY_CLIENT_ID }}
+          private-key: ${{ secrets.SHELLY_PRIVATE_KEY }}
+          owner: PSModule
+          repositories: Release-GHRepository-Test
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open or resume, test, merge, and verify the legacy case
+        env:
+          GH_TOKEN: ${{ steps.fixture-token.outputs.token }}
+          LEGACY_PR: ${{ inputs.legacy_pr }}
+          LEGACY_HEAD: ${{ inputs.legacy_head }}
+        run: ./.github/scripts/Invoke-ReleaseFixture.ps1 -Mode RunLegacy -LegacyPullRequest $env:LEGACY_PR -LegacyHead $env:LEGACY_HEAD
   StartLegacy:
     name: Open the legacy baseline pull request
     if: >-

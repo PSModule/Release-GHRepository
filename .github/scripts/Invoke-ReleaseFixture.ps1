@@ -14,7 +14,7 @@
 param(
     # Resolve a producer SHA, start a fixture case, verify a merged fixture case, or run a baseline-first pair step.
     [Parameter(Mandatory)]
-    [ValidateSet('Resolve', 'Start', 'Verify', 'StartLegacy', 'StartPairCandidate', 'ComparePair', 'RunPair')]
+    [ValidateSet('Resolve', 'Start', 'Verify', 'StartLegacy', 'StartPairCandidate', 'ComparePair', 'RunPair', 'RunLegacy')]
     [string] $Mode,
 
     # Producer pull request number in Resolve mode or fixture pull request number in Verify mode.
@@ -36,7 +36,8 @@ param(
     [Parameter()]
     [string] $Candidate,
 
-    # Exact head SHA of the open legacy fixture pull request to resume in RunPair mode.
+    # Exact head SHA of the open legacy fixture pull request to resume in RunPair and RunLegacy modes.
+    # Omit it in RunPair mode when the legacy pull request is already merged.
     [Parameter()]
     [AllowEmptyString()]
     [string] $LegacyHead
@@ -173,6 +174,31 @@ switch ($Mode) {
         }
         $pair = Invoke-ReleaseFixturePair @parameters -Confirm:$false
         Write-ReleaseFixturePairSummary -Pair $pair
+        return
+    }
+    'RunLegacy' {
+        if (-not $PSCmdlet.ShouldProcess('Legacy lane', 'Run')) {
+            return
+        }
+        $attempt = [int] $env:GITHUB_RUN_ATTEMPT
+        $progress = {
+            param($Line)
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @("- $Line")
+            Write-Information -MessageData $Line -InformationAction Continue
+        }
+        $parameters = @{
+            CaseId            = "$env:GITHUB_RUN_ID-$(2 * $attempt - 1)"
+            LegacyPullRequest = $LegacyPullRequest
+            LegacyHead        = $LegacyHead
+            Progress          = $progress
+        }
+        $legacy = Invoke-ReleaseFixtureLegacy @parameters -Confirm:$false
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @(
+            "Legacy baseline verified: [#$($legacy.case.number)]($($legacy.case.url)) | Squash: $($legacy.case.source) | Tag: $($legacy.report.tag)"
+            ''
+            "To finish the pair, dispatch run-pair with candidate_pr and legacy_pr=$($legacy.case.number). The merge is not repeated."
+            ''
+        )
         return
     }
     'ComparePair' {
