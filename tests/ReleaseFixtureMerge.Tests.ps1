@@ -225,9 +225,8 @@ Describe 'Deterministic fixture merge' {
             @{ Name = 'a check is missing'; Setup = { $script:repo.checks = @() }; Error = '*did not pass in time*' }
         ) {
             & $Setup
-            { Merge-ReleaseFixtureCase -PullRequest 6 -ExpectedHead $script:head -Lane Legacy -TimeoutSeconds 0.2 `
-                -PollSeconds 0.05 -Confirm:$false } |
-                Should -Throw $Error
+            $merge = @{ PullRequest = 6; ExpectedHead = $script:head; Lane = 'Legacy'; TimeoutSeconds = 0.2; PollSeconds = 0.05; Confirm = $false }
+            { Merge-ReleaseFixtureCase @merge } | Should -Throw $Error
             @($script:calls | Where-Object Method -NE 'GET').Count | Should -Be 0
         }
 
