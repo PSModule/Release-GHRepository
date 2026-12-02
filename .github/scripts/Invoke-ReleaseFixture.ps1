@@ -77,16 +77,18 @@ switch ($Mode) {
             return
         }
         $case = Start-ReleaseFixtureLegacyCase -CaseId $caseId -Confirm:$false
-        Add-ReleaseFixtureLabel -Case $case -Confirm:$false
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @(
             "Legacy fixture pull request: [#$($case.number)]($($case.url))"
             ''
             "Case: $($case.caseId) | Action pin: $($case.candidate) | Head: $($case.head)"
             ''
+        )
+        Write-Information -MessageData "Opened $($case.url)" -InformationAction Continue
+        Add-ReleaseFixtureLabel -Case $case -Confirm:$false
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @(
             'Approve and squash merge this pull request through the normal process. Then dispatch the candidate step.'
             ''
         )
-        Write-Information -MessageData "Opened $($case.url)" -InformationAction Continue
         return
     }
     'StartPairCandidate' {

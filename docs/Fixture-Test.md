@@ -74,6 +74,9 @@ Minimum setup:
    Use normal independent review and squash merge for that pull request.
 4. Run `compare` with `legacy_pr` and `candidate_fixture_pr`. Check the job summary for the result.
 
+If a start run fails after it opens a fixture pull request, use the job summary to find it. Close that pull request
+without a merge before you retry the start step.
+
 The job summary lists the action SHAs, pull requests, run URLs, squash commits, parents, and tags. It shows every comparison,
 including a mismatch in the case IDs, the candidate squash parent, a tag, or a release target. A mismatch fails the job after the
 summary is written. Other validation failures stop the job before the summary: a missing, stale, or invalid report, an unrelated

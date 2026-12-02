@@ -226,6 +226,47 @@ Describe 'Baseline-first pair in one fixture repository' {
             $case.scenario | Should -BeExactly 'one-step'
             $case.candidate | Should -BeExactly $script:baseline
         }
+
+        It 'links the opened pull request when the label request fails' {
+            Mock Start-ReleaseFixtureLegacyCase {
+                @{
+                    number    = 12
+                    url       = 'https://github.com/PSModule/Release-GHRepository-Test/pull/12'
+                    caseId    = '123-1'
+                    candidate = '750abed0ecab02394554b610dc3aa191e75e3248'
+                    head      = 'b' * 40
+                }
+            }
+            Mock Add-ReleaseFixtureLabel { throw 'GitHub API POST returned HTTP 403.' }
+
+            $driver = Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath '.github', 'scripts', 'Invoke-ReleaseFixture.ps1'
+            $summary = Join-Path -Path $TestDrive -ChildPath 'summary.md'
+            Set-Content -LiteralPath $summary -Value ''
+            $dispatch = @{
+                GITHUB_EVENT_NAME   = 'workflow_dispatch'
+                GITHUB_REPOSITORY   = 'PSModule/Release-GHRepository'
+                GITHUB_REF          = 'refs/heads/main'
+                GITHUB_RUN_ID       = '123'
+                GITHUB_RUN_ATTEMPT  = '1'
+                GITHUB_STEP_SUMMARY = $summary
+                GH_TOKEN            = $null
+            }
+            $previous = @{}
+            try {
+                foreach ($name in $dispatch.Keys) {
+                    $previous[$name] = [Environment]::GetEnvironmentVariable($name)
+                    [Environment]::SetEnvironmentVariable($name, $dispatch[$name])
+                }
+                { & $driver -Mode StartLegacy -Confirm:$false } | Should -Throw '*HTTP 403*'
+                $text = Get-Content -LiteralPath $summary -Raw
+                $text | Should -MatchExactly ([regex]::Escape("$script:fixtureUrl/pull/12"))
+                $text | Should -Not -Match 'Approve and squash merge'
+            } finally {
+                foreach ($name in $previous.Keys) {
+                    [Environment]::SetEnvironmentVariable($name, $previous[$name])
+                }
+            }
+        }
     }
 
     Describe 'Start-ReleaseFixturePairCandidate' {
