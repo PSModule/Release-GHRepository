@@ -29,13 +29,74 @@ before you start `configured-default` or `missing-decision`. The driver includes
 The producer checks out only its workflow commit. Shelly credentials are used only to issue a token scoped to the fixture repository.
 The driver sends only the scenario and exact candidate SHA as case data; it does not supply Shelly credentials to fixture jobs.
 
+## Compare against the published baseline
+
+After the workflow lands on `main`, open [Fixture Pair Test](https://github.com/PSModule/Release-GHRepository/actions/workflows/Fixture-Pair-Test.yml)
+in the producer repository, `PSModule/Release-GHRepository`. Select **Run workflow** and branch `main` for each step. You need write
+access to the producer repository to start a run. Do not dispatch from the fixture repository or from a pull request branch.
+
+The workflow runs two cases in [`Release-GHRepository-Test`](https://github.com/PSModule/Release-GHRepository-Test).
+The first case uses the published `v2.0.3` action (`750abed0ecab02394554b610dc3aa191e75e3248`) for a `one-step` release with `release:patch`.
+The second case uses the same scenario and label with an exact producer pull request SHA. The fixture routes a case file by its action SHA.
+The `v2.0.3` SHA runs only in `Legacy-Release-Test.yml`. Other SHAs run only in the candidate workflow.
+
+The cases are sequential, and their case IDs differ. The legacy case file stays on fixture `main`, so the candidate case starts from the
+legacy squash commit. Each release is checked relative to its own starting version, not against the other tag: the legacy release on an
+empty fixture must be `v0.0.1`, and the candidate release must be that tag plus one patch (`v0.0.2`).
+
+This setup supports one comparison that starts with an empty inventory. The workflow and driver accept only this fixture repository.
+A different fixture repository needs code and configuration changes.
+
+Minimum setup:
+
+- Fixture `main` includes `.github/workflows/Legacy-Release-Test.yml` and the schema-2 `tests/FixtureContract.json`.
+- The fixture has no releases, no tags, and no open fixture pull request.
+- The Shelly app is installed on the fixture repository. The producer workflow has access to `SHELLY_CLIENT_ID` and `SHELLY_PRIVATE_KEY`.
+- The `release:patch` label exists in the fixture.
+- Fixture pull requests use the normal independent review and squash merge.
+- Do not update the fixture case branches.
+- Do not run ordinary fixture cases or merge unrelated pull requests in the fixture until the pair finishes.
+
+| Step | Inputs | Result |
+| --- | --- | --- |
+| `start-legacy` | None | Opens the legacy pull request and adds `release:patch`. |
+| `start-candidate` | `candidate_pr` (open producer pull request), `legacy_pr` | Checks the legacy evidence, then opens the candidate pull request on the legacy squash. |
+| `compare` | `legacy_pr`, `candidate_fixture_pr` | Verifies both cases and compares them. |
+
+1. Run `start-legacy` without any pull request numbers. Find the legacy fixture pull request in the job summary.
+   Use normal independent review and squash merge for that pull request. The driver does not approve or merge it.
+2. Wait for a successful legacy bot report on the merged fixture pull request. Run `start-candidate` with `candidate_pr` and `legacy_pr`.
+   Keep the producer pull request open. The driver checks the report, including the exact action pin, head, squash, run URL, and tag `v0.0.1`.
+   The legacy squash parent must match the original case base. Fixture `main` must still be the legacy squash.
+   The only release and tag must be `v0.0.1` at that squash. The driver opens the candidate case only after these checks pass.
+   It reads the exact producer pull request SHA through the API. It does not check out or run that code.
+3. Wait for a successful `start-candidate` run. Find the candidate fixture pull request in the job summary.
+   Use normal independent review and squash merge for that pull request.
+4. Run `compare` with `legacy_pr` and `candidate_fixture_pr`. Check the job summary for the result.
+
+If a start run fails after it opens a fixture pull request, use the job summary to find it. Close that pull request
+without a merge before you retry the start step.
+
+The job summary lists the action SHAs, pull requests, run URLs, squash commits, parents, and tags. It shows every comparison,
+including a mismatch in the case IDs, the candidate squash parent, a tag, or a release target. A mismatch fails the job after the
+summary is written. Other validation failures stop the job before the summary: a missing, stale, or invalid report, an unrelated
+release or tag in the inventory, a one-file squash that has other changes, or a tag that does not match the report.
+
+Each step mints one token that is scoped to the fixture repository. The start steps request write access. The `compare` step requests
+read access only. The workflow shares the concurrency group of Fixture Test, so only one fixture workflow runs at a time.
+
+Limits of this first case: it covers only the `one-step` scenario with `release:patch`. The legacy workflow reports after the squash
+merge and does not report at pull request open. The driver finds each report only by the exact schema 2 fields. It does not prove that
+the legacy workflow is correct. After the pair finishes, keep both fixture releases as evidence. This workflow cannot start another pair
+with that inventory.
+
 ## Run unit tests without credentials
 
 [Fixture Driver Test](../.github/workflows/Fixture-Driver-Test.yml) runs the unit tests on pull requests. To run them locally
 from the repository root, use PowerShell 7.4 or later, Pester 5.7.1 or later, and [yq v4](https://github.com/mikefarah/yq) on `PATH`:
 
 ```powershell
-Invoke-Pester -Path ./tests/ReleaseFixture.Tests.ps1
+Invoke-Pester -Path ./tests/ReleaseFixture.Tests.ps1, ./tests/ReleaseFixturePair.Tests.ps1
 ```
 
 These tests substitute the driver's REST boundary. They do not use credentials or exercise the live fixture workflows.
