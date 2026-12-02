@@ -876,6 +876,18 @@ function Get-ReleaseFixtureLegacyEvidence {
     if ($report.tag -cne 'v0.0.1') {
         throw "The legacy release on an empty fixture must be v0.0.1, not $($report.tag). See $($report.run)."
     }
+
+    $headCommit = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/git/commits/$($case.head)"
+    $parents = $headCommit['parents']
+    if ($headCommit['sha'] -cne $case.head -or $parents -isnot [array] -or $parents.Count -ne 1 -or
+        $parents[0]['sha'] -cnotmatch $shaPattern) {
+        throw "The original legacy case head $($case.head) must have exactly one valid parent commit. See $($case.url)."
+    }
+    $originalBase = $parents[0]['sha']
+    if ($case.parent -cne $originalBase) {
+        throw "The legacy squash parent $($case.parent) does not match the original case base $originalBase. See $($case.url)."
+    }
+
     $release = Assert-ReleaseFixtureStableRelease -Tag $report.tag -Source $case.source -Lane 'Legacy' -AlsoTag $AlsoTag `
         -AllowTargetMismatch:$AllowTargetMismatch
     @{ case = $case; report = $report; release = $release }

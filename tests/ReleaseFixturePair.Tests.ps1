@@ -134,7 +134,13 @@ Describe 'Baseline-first pair in one fixture repository' {
                 '\AGET /releases\z' { return $state.releases }
                 '\AGET /git/matching-refs/tags\z' { return $state.tags }
                 '\AGET /git/ref/tags/(?<tag>.+)\z' { return @{ object = @{ type = 'commit'; sha = $state.tagSha[$Matches.tag] } } }
-                '\AGET /git/commits/(?<sha>[0-9a-f]{40})\z' { return @{ sha = $Matches.sha } }
+                '\AGET /git/commits/(?<sha>[0-9a-f]{40})\z' {
+                    $commit = @{ sha = $Matches.sha }
+                    if ($commit.sha -ceq $script:legacyHead) {
+                        $commit.parents = @(@{ sha = $script:mainSha })
+                    }
+                    return $commit
+                }
                 '\AGET /compare/' { return @{ status = 'ahead' } }
                 '\AGET /contents/tests/FixtureContract\.json' {
                     $json = ConvertTo-Json -Compress -Depth 4 -InputObject @{
@@ -279,6 +285,11 @@ Describe 'Baseline-first pair in one fixture repository' {
                 Error = '*pinned baseline*'
             }
             @{ Name = 'a main that moved after the legacy squash'; Setup = { $script:repo.main = 'f' * 40 }; Error = '*legacy squash*' }
+            @{
+                Name  = 'a legacy squash on a different base from the original case'
+                Setup = { $script:repo.squashes[$script:legacySquash].parents = @(@{ sha = 'f' * 40 }) }
+                Error = '*legacy squash parent*original case base*'
+            }
             @{
                 Name  = 'an open fixture pull request'
                 Setup = { $script:repo.open = @(New-TestPull -Number 4 -CaseId '2-1' -Head ('1' * 40) -Squash ('2' * 40)) }
