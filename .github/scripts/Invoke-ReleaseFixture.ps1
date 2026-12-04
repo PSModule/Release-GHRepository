@@ -91,7 +91,7 @@ function Write-ReleaseFixturePairSummary {
 
 switch ($Mode) {
     'Resolve' {
-        $sha = Resolve-ReleaseFixtureCandidate -PullRequest $PullRequest
+        $sha = Resolve-ReleaseFixtureCandidate -PullRequest $PullRequest -DispatchSha $env:GITHUB_SHA
         Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha=$sha" -Encoding utf8
         Write-Information -MessageData "Candidate commit: $sha" -InformationAction Continue
         return

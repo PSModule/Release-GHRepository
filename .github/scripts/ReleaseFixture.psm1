@@ -182,11 +182,18 @@ function Resolve-ReleaseFixtureCandidate {
         [Parameter()]
         [AllowEmptyString()]
         [ValidatePattern('\A(?:[1-9][0-9]*)?\z')]
-        [string] $PullRequest = ''
+        [string] $PullRequest = '',
+
+        # The producer commit from the dispatch event, used only when no pull request is selected.
+        [Parameter()]
+        [string] $DispatchSha
     )
 
     if ($PullRequest -ceq '') {
-        $candidate = Get-ReleaseFixtureMain -RepositoryApi $producerApi
+        if ($DispatchSha -cnotmatch $shaPattern) {
+            throw 'Supply the exact dispatch commit SHA (40 lowercase hexadecimal characters) when no producer pull request is selected.'
+        }
+        $candidate = $DispatchSha
     } else {
         $pull = Invoke-ReleaseFixtureRequest -Path "$producerApi/pulls/$PullRequest"
         if ($pull.number -ne $PullRequest -or $pull.state -cne 'open' -or $pull.base.ref -cne 'main' -or

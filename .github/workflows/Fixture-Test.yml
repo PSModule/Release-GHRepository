@@ -17,7 +17,7 @@ on:
           - skip
           - ci-failure
       candidate_pr:
-        description: Open producer pull request number. Omit only if producer main supports the fixture contract.
+        description: Open producer pull request number. Omit to test the dispatch commit if it supports the fixture contract.
         type: string
       fixture_pr:
         description: Merged fixture pull request number (recovery only; verifies the push instead of running a case)

@@ -74,6 +74,7 @@ BeforeAll {
 Describe 'Resolve-ReleaseFixtureCandidate' {
     BeforeEach {
         $script:producerRepo = @{ id = 100; full_name = 'PSModule/Release-GHRepository' }
+        $script:dispatchSha = 'e' * 40
         $script:pull = @{
             number = 109
             state  = 'open'
@@ -91,9 +92,11 @@ outputs:
 '@
         $script:candidateMetadataPath = "$script:producer/contents/action.yml?ref=$script:candidate"
         $script:mainMetadataPath = "$script:producer/contents/action.yml?ref=$script:mainSha"
+        $script:dispatchMetadataPath = "$script:producer/contents/action.yml?ref=$script:dispatchSha"
         $script:metadata = @{
             $script:candidateMetadataPath = $action
             $script:mainMetadataPath      = $action
+            $script:dispatchMetadataPath  = $action
         }
 
         Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
@@ -118,22 +121,33 @@ outputs:
     }
 
     It 'uses the exact producer pull request head' {
-        Resolve-ReleaseFixtureCandidate -PullRequest '109' | Should -BeExactly $script:candidate
+        Resolve-ReleaseFixtureCandidate -PullRequest '109' -DispatchSha $script:dispatchSha | Should -BeExactly $script:candidate
         Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
             $Path -ceq $script:candidateMetadataPath
         }
     }
 
-    It 'reads the current main SHA when no pull request is supplied' {
-        Resolve-ReleaseFixtureCandidate | Should -BeExactly $script:mainSha
+    It 'uses the dispatched commit when main advances before the job starts' {
+        Resolve-ReleaseFixtureCandidate -DispatchSha $script:dispatchSha | Should -BeExactly $script:dispatchSha
         Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
-            $Path -ceq $script:mainMetadataPath
+            $Path -ceq $script:dispatchMetadataPath
+        }
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Path -ceq "$script:producer/git/ref/heads/main"
         }
     }
 
-    It 'requires a compatible candidate_pr if main does not support the fixture contract' {
-        $script:metadata[$script:mainMetadataPath] = 'inputs: {WhatIf: {description: Preview}}'
-        { Resolve-ReleaseFixtureCandidate } | Should -Throw '*candidate_pr*'
+    It 'rejects an invalid dispatch SHA (<Name>) before making a request' -ForEach @(
+        @{ Name = 'missing'; Sha = '' }
+        @{ Name = 'branch name'; Sha = 'refs/heads/main' }
+    ) {
+        { Resolve-ReleaseFixtureCandidate -DispatchSha $Sha } | Should -Throw '*exact dispatch commit SHA*'
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly
+    }
+
+    It 'requires a compatible candidate_pr if the dispatch commit does not support the fixture contract' {
+        $script:metadata[$script:dispatchMetadataPath] = 'inputs: {WhatIf: {description: Preview}}'
+        { Resolve-ReleaseFixtureCandidate -DispatchSha $script:dispatchSha } | Should -Throw '*candidate_pr*'
     }
 
     It 'rejects a producer pull request that does not declare the required version output' {
