@@ -32,7 +32,7 @@ permissions: {}
 # Share the group of Fixture Test so only one fixture workflow writes at a time.
 concurrency:
   group: Fixture Test-${{ github.ref }}
-  cancel-in-progress: false
+  queue: max
 
 defaults:
   run:

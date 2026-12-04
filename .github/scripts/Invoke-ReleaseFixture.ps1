@@ -5,7 +5,8 @@
     Resolve a candidate or drive one case in the release fixture repository.
 
     .DESCRIPTION
-    Run only in the producer's main-branch dispatch workflow. Read GH_TOKEN from the current step.
+    Run only in a trusted workflow on producer main. Read GH_TOKEN from the current step.
+    Automatic requests can resolve and run only the exact producer pull request head that requested the fixture test.
 
     .EXAMPLE
     ./Invoke-ReleaseFixture.ps1 -Mode Resolve -PullRequest '109'
@@ -28,11 +29,11 @@ param(
     [AllowEmptyString()]
     [string] $LegacyPullRequest,
 
-    # Scenario name in Start mode.
+    # Scenario name for a manual Start or Run.
     [Parameter()]
     [string] $Scenario,
 
-    # Resolved producer SHA in Start, StartPairCandidate, and RunPair modes.
+    # Resolved producer SHA in Start, Run, StartPairCandidate, and RunPair modes.
     [Parameter()]
     [string] $Candidate,
 
@@ -45,9 +46,32 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-if ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REPOSITORY -cne 'PSModule/Release-GHRepository' -or
-    $env:GITHUB_REF -cne 'refs/heads/main') {
-    throw 'Run this driver only from a manual dispatch on PSModule/Release-GHRepository main.'
+$automatic = $env:GITHUB_EVENT_NAME -ceq 'workflow_run'
+if ($env:GITHUB_REPOSITORY -cne 'PSModule/Release-GHRepository' -or $env:GITHUB_REF -cne 'refs/heads/main' -or
+    ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -and (-not $automatic -or $Mode -cnotin 'Resolve', 'Run'))) {
+    throw 'Run this driver only from a supported trigger on PSModule/Release-GHRepository main.'
+}
+
+$producerPull = $null
+if ($automatic) {
+    $requestEvent = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
+    $request = $requestEvent.workflow_run
+    $repo = $requestEvent.repository
+    $pulls = $request.pull_requests
+    $invalidRequest = 'Expected a successful same-repository fixture request for one exact producer pull request head.'
+    if ($requestEvent.action -cne 'completed' -or $request.path -cne '.github/workflows/Fixture-Candidate-Request.yml' -or
+        $request.event -cne 'pull_request' -or $request.status -cne 'completed' -or $request.conclusion -cne 'success' -or
+        $repo.full_name -cne $env:GITHUB_REPOSITORY -or $repo.id -le 0 -or
+        $request.repository.id -ne $repo.id -or $request.head_repository.id -ne $repo.id -or
+        $request.head_sha -cnotmatch '\A[0-9a-f]{40}\z' -or $pulls -isnot [array] -or $pulls.Count -ne 1) {
+        throw $invalidRequest
+    }
+    $producerPull = $pulls[0]
+    if ([string] $producerPull.number -cnotmatch '\A[1-9][0-9]*\z' -or $producerPull.base.ref -cne 'main' -or
+        $producerPull.base.repo.id -ne $repo.id -or $producerPull.head.repo.id -ne $repo.id -or
+        $producerPull.head.sha -cne $request.head_sha -or $PullRequest) {
+        throw $invalidRequest
+    }
 }
 Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'ReleaseFixture.psm1')
 
@@ -91,7 +115,12 @@ function Write-ReleaseFixturePairSummary {
 
 switch ($Mode) {
     'Resolve' {
-        $sha = Resolve-ReleaseFixtureCandidate -PullRequest $PullRequest -DispatchSha $env:GITHUB_SHA
+        $selection = if ($automatic) {
+            @{ PullRequest = [string] $producerPull.number; ExpectedHead = $producerPull.head.sha }
+        } else {
+            @{ PullRequest = $PullRequest; DispatchSha = $env:GITHUB_SHA }
+        }
+        $sha = Resolve-ReleaseFixtureCandidate @selection
         Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha=$sha" -Encoding utf8
         Write-Information -MessageData "Candidate commit: $sha" -InformationAction Continue
         return
@@ -116,9 +145,19 @@ switch ($Mode) {
         $runType = 'Open pull request'
     }
     'Run' {
+        if ($automatic) {
+            if ($Candidate -cne $producerPull.head.sha) {
+                throw "Candidate $Candidate does not match the requested head $($producerPull.head.sha)."
+            }
+            $Scenario = 'one-step'
+        }
         $caseId = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
         if (-not $PSCmdlet.ShouldProcess("Fixture case $caseId", 'Run')) {
             return
+        }
+        if ($automatic) {
+            $url = "https://github.com/$env:GITHUB_REPOSITORY/pull/$($producerPull.number)"
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value "Producer pull request: [$url]($url) at $Candidate."
         }
         $progress = {
             param($Line)

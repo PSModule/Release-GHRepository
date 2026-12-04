@@ -127,6 +127,20 @@ outputs:
         }
     }
 
+    It 'checks the contract at the expected pull request head' {
+        Resolve-ReleaseFixtureCandidate -PullRequest '109' -ExpectedHead $script:candidate | Should -BeExactly $script:candidate
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
+            $Path -ceq $script:candidateMetadataPath
+        }
+    }
+
+    It 'rejects a stale request instead of selecting the new pull request head' {
+        { Resolve-ReleaseFixtureCandidate -PullRequest '109' -ExpectedHead $script:headSha } | Should -Throw '*expected head*'
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Path -ceq $script:candidateMetadataPath
+        }
+    }
+
     It 'uses the dispatched commit when main advances before the job starts' {
         Resolve-ReleaseFixtureCandidate -DispatchSha $script:dispatchSha | Should -BeExactly $script:dispatchSha
         Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
@@ -422,13 +436,21 @@ Describe 'Start-ReleaseFixtureCase' {
         }
     }
 
-    It 'refuses to write when a seed file was added to the fixture' {
-        $script:fixtureTree.tree += @{ type = 'blob'; mode = '100644'; path = 'tests/Extra.ps1'; sha = 'e' * 40 }
+    It 'refuses to write when the fixture contains an unseeded file at <Path>' -ForEach @(
+        @{ Path = 'tests/Extra.ps1'; Mode = '100644' }
+        @{ Path = '.github/auto-release.yml'; Mode = '100644' }
+        @{ Path = 'tests/cases/Extra.Tests.ps1'; Mode = '100644' }
+        @{ Path = 'tests/cases/122-1.json'; Mode = '120000' }
+    ) {
+        $script:fixtureTree.tree += @{ type = 'blob'; mode = $Mode; path = $Path; sha = 'e' * 40 }
         { Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2' } |
             Should -Throw '*unexpected*'
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Method -in 'POST', 'PUT'
+        }
     }
 
-    It 'ignores runtime case data and files outside the trusted tree' {
+    It 'allows synthetic JSON cases and known repository metadata outside the seed' {
         $script:fixtureTree.tree += @{ type = 'blob'; mode = '100644'; path = 'tests/cases/122-1.json'; sha = 'e' * 40 }
         $script:fixtureTree.tree += @{ type = 'blob'; mode = '100644'; path = 'README.md'; sha = 'e' * 40 }
         (Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2').number | Should -Be 40

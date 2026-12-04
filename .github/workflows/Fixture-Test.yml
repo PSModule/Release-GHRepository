@@ -1,6 +1,7 @@
 name: Fixture Test
 
-on:
+# The trusted workflow reads only GitHub PR metadata. It does not check out the candidate or use request artifacts.
+on: # zizmor: ignore[dangerous-triggers]
   workflow_dispatch:
     # checkov:skip=CKV_GHA_7:Validated inputs select a fixture case. This workflow does not build or publish a producer artifact.
     inputs:
@@ -22,12 +23,15 @@ on:
       fixture_pr:
         description: Merged fixture pull request number (recovery only; verifies the push instead of running a case)
         type: string
+  workflow_run:
+    workflows: [Fixture Candidate Request]
+    types: [completed]
 
 permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  queue: max
 
 defaults:
   run:
@@ -37,10 +41,14 @@ jobs:
   Run:
     name: Run a scenario and verify its reports
     if: >-
-      github.event_name == 'workflow_dispatch' &&
       github.repository == 'PSModule/Release-GHRepository' &&
       github.ref == 'refs/heads/main' &&
-      inputs.fixture_pr == ''
+      ((github.event_name == 'workflow_dispatch' && inputs.fixture_pr == '') ||
+      (github.event_name == 'workflow_run' &&
+      vars.RELEASE_FIXTURE_PR_TESTS == 'true' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id))
     runs-on: ubuntu-24.04
     # Up to ten minutes each for the open report, the fixture checks, and the push report.
     timeout-minutes: 40

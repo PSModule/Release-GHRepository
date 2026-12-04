@@ -13,7 +13,19 @@ $legacyBaseline = '750abed0ecab02394554b610dc3aa191e75e3248'
 $legacyWorkflowPath = '.github/workflows/Legacy-Release-Test.yml'
 # The producer repository owns the trusted fixture files. Fixture main must match this seed before the driver writes a case.
 $seedRoot = Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath '..', 'fixtures', 'release-fixture', 'seed'
-$trustedPathPattern = '\A(?:\.github/workflows/|tests/|tests-baseline/)'
+$casePathPattern = '\Atests/cases/[1-9][0-9]*-[1-9][0-9]*\.json\z'
+$fixtureMetadata = @(
+    '.claude/CLAUDE.md'
+    '.gitattributes'
+    '.github/CODEOWNERS'
+    '.github/CONTRIBUTING.md'
+    '.github/copilot-instructions.md'
+    '.github/dependabot.yml'
+    '.gitignore'
+    'AGENTS.md'
+    'LICENSE'
+    'README.md'
+)
 $shaPattern = '\A[0-9a-f]{40}\z'
 # The fixture's pull request workflows run as GitHub Actions. Each check name below must succeed once per pull request event.
 $actionsAppId = 15368
@@ -186,8 +198,16 @@ function Resolve-ReleaseFixtureCandidate {
 
         # The producer commit from the dispatch event, used only when no pull request is selected.
         [Parameter()]
-        [string] $DispatchSha
+        [string] $DispatchSha,
+
+        # Refuse to select a newer head for a queued pull request test.
+        [Parameter()]
+        [string] $ExpectedHead
     )
+
+    if ($PSBoundParameters.ContainsKey('ExpectedHead') -and ($PullRequest -ceq '' -or $ExpectedHead -cnotmatch $shaPattern)) {
+        throw 'An expected head requires a producer pull request number and a full lowercase SHA.'
+    }
 
     if ($PullRequest -ceq '') {
         if ($DispatchSha -cnotmatch $shaPattern) {
@@ -204,6 +224,9 @@ function Resolve-ReleaseFixtureCandidate {
         }
         if ($pull.head.sha -cnotmatch $shaPattern) {
             throw "Producer pull request #$PullRequest did not return a valid head SHA."
+        }
+        if ($ExpectedHead -and $pull.head.sha -cne $ExpectedHead) {
+            throw "Producer pull request #$PullRequest has head $($pull.head.sha), not the expected head $ExpectedHead."
         }
         $candidate = $pull.head.sha
     }
@@ -499,7 +522,7 @@ function Get-ReleaseFixtureSeed {
 function Assert-ReleaseFixtureSeed {
     <#
         .SYNOPSIS
-        Fail unless the trusted files of fixture main match the versioned seed in this repository. Runtime case data is ignored.
+        Require the fixture tree to match the producer seed, except for known metadata and synthetic JSON cases.
 
         .EXAMPLE
         Assert-ReleaseFixtureSeed -Main ('a' * 40)
@@ -523,10 +546,15 @@ function Assert-ReleaseFixtureSeed {
     }
     $actual = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     foreach ($entry in $tree['tree']) {
-        if ($entry['type'] -cne 'blob' -or $entry['path'] -cnotmatch $trustedPathPattern -or $entry['path'] -clike 'tests/cases/*') {
+        if ($entry['type'] -ceq 'tree') {
             continue
         }
-        $actual[$entry['path']] = $entry
+        $path = $entry['path']
+        if (-not $seed.ContainsKey($path) -and $entry['type'] -ceq 'blob' -and $entry['mode'] -ceq '100644' -and
+            ($path -cin $fixtureMetadata -or $path -cmatch $casePathPattern)) {
+            continue
+        }
+        $actual[$path] = $entry
     }
     $missing = @($seed.Keys | Where-Object { -not $actual.ContainsKey($_) } | Sort-Object)
     $unexpected = @($actual.Keys | Where-Object { -not $seed.ContainsKey($_) } | Sort-Object)

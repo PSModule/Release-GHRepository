@@ -441,7 +441,31 @@ Describe 'Deterministic fixture merge' {
         }
     }
 
-    Describe 'Invoke-ReleaseFixture.ps1 RunPair' {
+    Describe 'Invoke-ReleaseFixture.ps1' {
+        BeforeAll {
+            function Invoke-TestFixtureDriver {
+                <#
+                    .SYNOPSIS
+                    Run a fixture driver mode in the test GitHub Actions environment.
+                #>
+                [CmdletBinding()]
+                param([hashtable] $Parameters)
+
+                $previous = @{}
+                try {
+                    foreach ($name in $script:dispatch.Keys) {
+                        $previous[$name] = [Environment]::GetEnvironmentVariable($name)
+                        [Environment]::SetEnvironmentVariable($name, $script:dispatch[$name])
+                    }
+                    & $script:driver @Parameters
+                } finally {
+                    foreach ($name in $previous.Keys) {
+                        [Environment]::SetEnvironmentVariable($name, $previous[$name])
+                    }
+                }
+            }
+        }
+
         BeforeEach {
             $script:summary = Join-Path -Path $TestDrive -ChildPath 'summary.md'
             Set-Content -LiteralPath $script:summary -Value ''
@@ -466,17 +490,8 @@ Describe 'Deterministic fixture merge' {
         It 'uses distinct case IDs per attempt, passes the resume inputs, and writes the summary' {
             $result = & $script:pair $true
             Mock Invoke-ReleaseFixturePair -MockWith { $result }.GetNewClosure()
-            $previous = @{}
-            try {
-                foreach ($name in $script:dispatch.Keys) {
-                    $previous[$name] = [Environment]::GetEnvironmentVariable($name)
-                    [Environment]::SetEnvironmentVariable($name, $script:dispatch[$name])
-                }
-                & $script:driver -Mode RunPair -Candidate ('a' * 40) -LegacyPullRequest 6 -LegacyHead ('0' * 40) -Confirm:$false
-            } finally {
-                foreach ($name in $previous.Keys) {
-                    [Environment]::SetEnvironmentVariable($name, $previous[$name])
-                }
+            Invoke-TestFixtureDriver -Parameters @{
+                Mode = 'RunPair'; Candidate = 'a' * 40; LegacyPullRequest = '6'; LegacyHead = '0' * 40; Confirm = $false
             }
             Should -Invoke Invoke-ReleaseFixturePair -Times 1 -Exactly -ParameterFilter {
                 $LegacyCaseId -ceq '123-3' -and $CandidateCaseId -ceq '123-4' -and $LegacyPullRequest -ceq '6' -and $LegacyHead -ceq ('0' * 40)
@@ -487,18 +502,7 @@ Describe 'Deterministic fixture merge' {
         It 'runs only the legacy lane for RunLegacy and points to run-pair' {
             $evidence = @{ case = @{ number = 6; url = 'u'; source = 's' }; report = @{ tag = 'v0.0.1' } }
             Mock Invoke-ReleaseFixtureLegacy -MockWith { $evidence }.GetNewClosure()
-            $previous = @{}
-            try {
-                foreach ($name in $script:dispatch.Keys) {
-                    $previous[$name] = [Environment]::GetEnvironmentVariable($name)
-                    [Environment]::SetEnvironmentVariable($name, $script:dispatch[$name])
-                }
-                & $script:driver -Mode RunLegacy -LegacyPullRequest 6 -LegacyHead ('0' * 40) -Confirm:$false
-            } finally {
-                foreach ($name in $previous.Keys) {
-                    [Environment]::SetEnvironmentVariable($name, $previous[$name])
-                }
-            }
+            Invoke-TestFixtureDriver -Parameters @{ Mode = 'RunLegacy'; LegacyPullRequest = '6'; LegacyHead = '0' * 40; Confirm = $false }
             Should -Invoke Invoke-ReleaseFixtureLegacy -Times 1 -Exactly -ParameterFilter {
                 $CaseId -ceq '123-3' -and $LegacyPullRequest -ceq '6' -and $LegacyHead -ceq ('0' * 40)
             }
@@ -512,18 +516,7 @@ Describe 'Deterministic fixture merge' {
                 pushReport = @{ tag = 'v0.0.1' }
             }
             Mock Invoke-ReleaseFixtureRun -MockWith { $result }.GetNewClosure()
-            $previous = @{}
-            try {
-                foreach ($name in $script:dispatch.Keys) {
-                    $previous[$name] = [Environment]::GetEnvironmentVariable($name)
-                    [Environment]::SetEnvironmentVariable($name, $script:dispatch[$name])
-                }
-                & $script:driver -Mode Run -Scenario one-step -Candidate ('a' * 40) -Confirm:$false
-            } finally {
-                foreach ($name in $previous.Keys) {
-                    [Environment]::SetEnvironmentVariable($name, $previous[$name])
-                }
-            }
+            Invoke-TestFixtureDriver -Parameters @{ Mode = 'Run'; Scenario = 'one-step'; Candidate = 'a' * 40; Confirm = $false }
             Should -Invoke Invoke-ReleaseFixtureRun -Times 1 -Exactly -ParameterFilter {
                 $CaseId -ceq '123-2' -and $Scenario -ceq 'one-step' -and $Candidate -ceq ('a' * 40)
             }
@@ -533,19 +526,84 @@ Describe 'Deterministic fixture merge' {
         It 'writes the full summary and then fails on a mismatch' {
             $result = & $script:pair $false
             Mock Invoke-ReleaseFixturePair -MockWith { $result }.GetNewClosure()
-            $previous = @{}
-            try {
-                foreach ($name in $script:dispatch.Keys) {
-                    $previous[$name] = [Environment]::GetEnvironmentVariable($name)
-                    [Environment]::SetEnvironmentVariable($name, $script:dispatch[$name])
-                }
-                { & $script:driver -Mode RunPair -Candidate ('a' * 40) -Confirm:$false } | Should -Throw '*do not match*'
-            } finally {
-                foreach ($name in $previous.Keys) {
-                    [Environment]::SetEnvironmentVariable($name, $previous[$name])
-                }
-            }
+            { Invoke-TestFixtureDriver -Parameters @{ Mode = 'RunPair'; Candidate = 'a' * 40; Confirm = $false } } |
+                Should -Throw '*do not match*'
             Get-Content -LiteralPath $script:summary -Raw | Should -Match 'MISMATCH'
+        }
+
+        Context 'Automatic candidate request' {
+            BeforeEach {
+                $repo = @{ id = 100; full_name = 'PSModule/Release-GHRepository' }
+                $script:dispatch.GITHUB_EVENT_NAME = 'workflow_run'
+                $script:dispatch.GITHUB_EVENT_PATH = Join-Path -Path $TestDrive -ChildPath 'event.json'
+                $script:dispatch.GITHUB_OUTPUT = Join-Path -Path $TestDrive -ChildPath 'resolve.txt'
+                $script:dispatch.GITHUB_SHA = 'd' * 40
+                $script:requestEvent = @{
+                    action       = 'completed'
+                    repository   = $repo
+                    workflow_run = @{
+                        path            = '.github/workflows/Fixture-Candidate-Request.yml'
+                        event           = 'pull_request'
+                        status          = 'completed'
+                        conclusion      = 'success'
+                        head_sha        = $script:head
+                        repository      = $repo
+                        head_repository = $repo
+                        pull_requests   = @(@{
+                                number = 109
+                                base   = @{ ref = 'main'; repo = $repo }
+                                head   = @{ sha = $script:head; repo = $repo }
+                            })
+                    }
+                }
+                $script:requestEvent | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $script:dispatch.GITHUB_EVENT_PATH
+                Mock Resolve-ReleaseFixtureCandidate { throw 'Unexpected candidate resolution.' }
+                Mock Invoke-ReleaseFixtureRun { throw 'Unexpected fixture write.' }
+            }
+
+            It 'resolves the PR number and exact event head, not producer main' {
+                $head = $script:head
+                Mock Resolve-ReleaseFixtureCandidate -MockWith { $head }.GetNewClosure()
+                Invoke-TestFixtureDriver -Parameters @{ Mode = 'Resolve' }
+                Should -Invoke Resolve-ReleaseFixtureCandidate -Times 1 -Exactly -ParameterFilter {
+                    $PullRequest -ceq '109' -and $ExpectedHead -ceq $script:head -and -not $DispatchSha
+                }
+                Get-Content -LiteralPath $script:dispatch.GITHUB_OUTPUT | Should -BeExactly "sha=$script:head"
+            }
+
+            It 'rejects an <Name> before resolving the candidate' -ForEach @(
+                @{ Name = 'event from a fork'; Setup = { $script:requestEvent.workflow_run.head_repository = @{ id = 101 } } }
+                @{ Name = 'event with no PR'; Setup = { $script:requestEvent.workflow_run.pull_requests = @() } }
+                @{
+                    Name  = 'event with a different PR head'
+                    Setup = { $script:requestEvent.workflow_run.pull_requests[0].head.sha = 'e' * 40 }
+                }
+            ) {
+                & $Setup
+                $script:requestEvent | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $script:dispatch.GITHUB_EVENT_PATH
+                { Invoke-TestFixtureDriver -Parameters @{ Mode = 'Resolve' } } | Should -Throw '*same-repository fixture request*'
+                Should -Invoke Resolve-ReleaseFixtureCandidate -Times 0 -Exactly
+            }
+
+            It 'runs the fixed one-step case and links the producer pull request' {
+                $result = @{
+                    case       = @{ caseId = '123-2'; scenario = 'one-step'; candidate = $script:head }
+                    merged     = @{ source = $script:squash }
+                    pushReport = @{ tag = 'v0.0.1' }
+                }
+                Mock Invoke-ReleaseFixtureRun -MockWith { $result }.GetNewClosure()
+                Invoke-TestFixtureDriver -Parameters @{ Mode = 'Run'; Candidate = $script:head; Confirm = $false }
+                Should -Invoke Invoke-ReleaseFixtureRun -Times 1 -Exactly -ParameterFilter {
+                    $Scenario -ceq 'one-step' -and $Candidate -ceq $script:head
+                }
+                Get-Content -LiteralPath $script:summary -Raw | Should -Match '/pull/109'
+            }
+
+            It 'does not write when the candidate differs from the event head' {
+                { Invoke-TestFixtureDriver -Parameters @{ Mode = 'Run'; Candidate = 'e' * 40; Confirm = $false } } |
+                    Should -Throw '*does not match the requested head*'
+                Should -Invoke Invoke-ReleaseFixtureRun -Times 0 -Exactly
+            }
         }
     }
 
