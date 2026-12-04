@@ -38,6 +38,7 @@ $prWorkflowPath = ".github/workflows/$prWorkflowFile"
 $anonymousLimit = 50
 $script:anonymousRequests = 0
 $versionCore = 'v(?<major>0|[1-9][0-9]*)\.(?<minor>0|[1-9][0-9]*)\.(?<patch>0|[1-9][0-9]*)'
+$patchReleaseScenarios = 'staged', 'one-step', 'configured-default'
 $scenarioLabels = @{
     preview              = 'release:patch'
     staged               = 'release:patch'
@@ -352,9 +353,9 @@ function Resolve-ReleaseFixtureTagCommit {
 function Get-ReleaseFixtureBaseline {
     <#
         .SYNOPSIS
-        Find the source commit of the greatest published stable fixture version.
+        Find the greatest stable fixture release source and calculate the next patch tag.
     #>
-    [OutputType([string])]
+    [OutputType([hashtable])]
     [CmdletBinding()]
     param(
         [Parameter()]
@@ -376,10 +377,12 @@ function Get-ReleaseFixtureBaseline {
     }
     $latest = $versions | Sort-Object -Property Major, Minor, Patch -Descending -Top 1
     if ($null -eq $latest) {
-        'initial'
-        return
+        return @{ source = 'initial'; nextPatchTag = 'v0.0.1' }
     }
-    Resolve-ReleaseFixtureTagCommit -Tag $latest.Tag -Lane $Lane
+    @{
+        source       = Resolve-ReleaseFixtureTagCommit -Tag $latest.Tag -Lane $Lane
+        nextPatchTag = "v$($latest.Major).$($latest.Minor).$($latest.Patch + 1)"
+    }
 }
 
 function Test-ReleaseFixturePullRequest {
@@ -655,13 +658,14 @@ function Start-ReleaseFixtureCase {
     $label = $contract.scenarios[$Scenario]
 
     $baseline = Get-ReleaseFixtureBaseline -Lane $Lane
-    if ($Scenario -cin 'configured-default', 'missing-decision' -and $baseline -cne $main) {
+    $baseSource = $baseline.source
+    if ($Scenario -cin 'configured-default', 'missing-decision' -and $baseSource -cne $main) {
         throw "Fixture main must match the published stable source before '$Scenario'. Publish an explicit patch case first."
     }
-    if ($baseline -cne 'initial' -and $baseline -cne $main) {
-        $comparison = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/compare/$baseline...$main" -TokenVariable $token
+    if ($baseSource -cne 'initial' -and $baseSource -cne $main) {
+        $comparison = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/compare/$baseSource...$main" -TokenVariable $token
         if ($comparison.status -cne 'ahead') {
-            throw "Fixture main at $main does not descend from the published stable source at $baseline."
+            throw "Fixture main at $main does not descend from the published stable source at $baseSource."
         }
     }
     $activity = 'opened'
@@ -702,7 +706,7 @@ function Start-ReleaseFixtureCase {
         "Synthetic fixture case $CaseId tests the '$Scenario' scenario with producer commit $Candidate."
         'This release also covers any fixture maintenance changes since the last stable release.'
         ''
-        "<!-- release-range: $baseline...$main -->"
+        "<!-- release-range: $baseSource...$main -->"
     ) -join "`n"
     $pull = Invoke-ReleaseFixtureRequest -Method POST -Path "$fixtureApi/pulls" -TokenVariable $token -Body @{
         base  = 'main'
@@ -719,16 +723,17 @@ function Start-ReleaseFixtureCase {
         throw "The new fixture pull request does not match the selected base and case head: $url"
     }
     @{
-        lane      = $Lane
-        number    = $pull.number
-        url       = $url
-        caseId    = $CaseId
-        candidate = $Candidate
-        scenario  = $Scenario
-        event     = 'pull_request'
-        activity  = $activity
-        head      = $head
-        label     = $label
+        lane         = $Lane
+        number       = $pull.number
+        url          = $url
+        caseId       = $CaseId
+        candidate    = $Candidate
+        scenario     = $Scenario
+        event        = 'pull_request'
+        activity     = $activity
+        head         = $head
+        label        = $label
+        nextPatchTag = $baseline.nextPatchTag
     }
 }
 
@@ -897,7 +902,7 @@ function Find-ReleaseFixtureReport {
             throw "Fixture report must be verified and have a successful oracle. See $run."
         }
         $tag = $report['tag']
-        $stableWrite = $bindsSource -and $Case.scenario -cin 'staged', 'one-step', 'configured-default'
+        $stableWrite = $bindsSource -and $Case.scenario -cin $patchReleaseScenarios
         if ($stableWrite) {
             if ($tag -isnot [string] -or $tag -cnotmatch "\A$versionCore\z") {
                 throw "Fixture $($Case.event) report must include the published stable tag. See $run."
@@ -1505,6 +1510,11 @@ function Invoke-ReleaseFixtureRun {
     Add-ReleaseFixtureLabel -Case $case -Confirm:$false
     & $Progress "Opened fixture pull request [#$($case.number)]($($case.url)) at head $($case.head)."
     $openReport = Wait-ReleaseFixtureReport -Case $case
+    $publishesPatch = $case.scenario -cin $patchReleaseScenarios
+    $expectedPatchTag = $case.nextPatchTag
+    if ($publishesPatch -and "v$($openReport.version)" -cne $expectedPatchTag) {
+        throw "The fixture plan reported version '$($openReport.version)', not the expected patch $expectedPatchTag. See $($openReport.run)."
+    }
     & $Progress "Verified open report [$($openReport.run)]($($openReport.run))."
 
     if ($case.scenario -ceq 'missing-decision') {
@@ -1517,6 +1527,10 @@ function Invoke-ReleaseFixtureRun {
         -TimeoutSeconds $TimeoutSeconds -PollSeconds $PollSeconds -Confirm:$false
     & $Progress "Checks passed and squash merged pull request #$($case.number) as $($merged.source)."
     $pushReport = Wait-ReleaseFixtureReport -Case $merged
+    if ($publishesPatch -and ($pushReport.tag -cne $expectedPatchTag -or "v$($pushReport.version)" -cne $expectedPatchTag)) {
+        $actualPatch = "version '$($pushReport.version)' and tag '$($pushReport.tag)'"
+        throw "The fixture push reported $actualPatch, not the expected patch $expectedPatchTag. See $($pushReport.run)."
+    }
     & $Progress "Verified push report [$($pushReport.run)]($($pushReport.run))."
     @{ case = $case; openReport = $openReport; merged = $merged; pushReport = $pushReport }
 }

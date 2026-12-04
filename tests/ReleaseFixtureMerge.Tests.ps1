@@ -358,11 +358,24 @@ Describe 'Deterministic fixture merge' {
             $script:open = @{
                 number = 6; url = 'u'; caseId = '123-1'; scenario = 'one-step'; head = $script:head; candidate = 'c'; event = 'pull_request'
             }
+            $script:open.nextPatchTag = 'v0.0.2'
+            $script:openVersion = '0.0.2'
+            $script:pushVersion = '0.0.2'
+            $script:pushTag = 'v0.0.2'
             Mock Start-ReleaseFixtureCase -ModuleName ReleaseFixture { $script:order += 'start'; $script:open }
             Mock Add-ReleaseFixtureLabel -ModuleName ReleaseFixture { $script:order += 'label' }
             Mock Wait-ReleaseFixtureReport -ModuleName ReleaseFixture {
                 $script:order += "report:$($Case.event)"
-                @{ run = 'https://github.com/PSModule/Release-GHRepository-Test/actions/runs/1'; tag = $null }
+                $report = @{
+                    run     = 'https://github.com/PSModule/Release-GHRepository-Test/actions/runs/1'
+                    version = $script:openVersion
+                    tag     = $null
+                }
+                if ($Case.event -ceq 'push') {
+                    $report.version = $script:pushVersion
+                    $report.tag = $script:pushTag
+                }
+                $report
             }
             Mock Merge-ReleaseFixtureCase -ModuleName ReleaseFixture { $script:order += 'merge'; @{ number = 6; event = 'push'; source = 'sq' } }
             Mock Close-ReleaseFixtureCase -ModuleName ReleaseFixture { $script:order += 'close' }
@@ -376,6 +389,20 @@ Describe 'Deterministic fixture merge' {
             }
             Should -Invoke Close-ReleaseFixtureCase -ModuleName ReleaseFixture -Times 0 -Exactly
             $run.merged.source | Should -BeExactly 'sq'
+        }
+
+        It 'refuses to merge a candidate that plans a major bump instead of the expected patch' {
+            $script:openVersion = '1.0.0'
+            { Invoke-ReleaseFixtureRun -Scenario one-step -Candidate ('a' * 40) -CaseId '123-1' -Confirm:$false } |
+                Should -Throw '*expected patch v0.0.2*'
+            Should -Invoke Merge-ReleaseFixtureCase -ModuleName ReleaseFixture -Times 0 -Exactly
+        }
+
+        It 'fails if the pushed version and tag differ from the expected patch' {
+            $script:pushVersion = '1.0.0'
+            $script:pushTag = 'v1.0.0'
+            { Invoke-ReleaseFixtureRun -Scenario one-step -Candidate ('a' * 40) -CaseId '123-1' -Confirm:$false } |
+                Should -Throw '*expected patch v0.0.2*'
         }
 
         It 'closes without merging for missing-decision after the open report' {
@@ -531,7 +558,7 @@ Describe 'Deterministic fixture merge' {
             Get-Content -LiteralPath $script:summary -Raw | Should -Match 'MISMATCH'
         }
 
-        Context 'Automatic candidate request' {
+        Pester\Context 'Automatic candidate request' {
             BeforeEach {
                 $repo = @{ id = 100; full_name = 'PSModule/Release-GHRepository' }
                 $script:dispatch.GITHUB_EVENT_NAME = 'workflow_run'

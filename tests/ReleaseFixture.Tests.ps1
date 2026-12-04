@@ -459,6 +459,7 @@ Describe 'Start-ReleaseFixtureCase' {
     It 'uses initial with no published stable release and adds only the candidate case' {
         $result = Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2'
         $script:prBody -split "`n" | Should -Contain "<!-- release-range: initial...$script:mainSha -->"
+        $result.nextPatchTag | Should -BeExactly 'v0.0.1'
         $script:caseWrite.branch | Should -BeExactly 'release-fixture/123-2'
         $script:caseWrite.ContainsKey('sha') | Should -BeFalse
         $caseData = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($script:caseWrite.content)) |
@@ -478,8 +479,9 @@ Describe 'Start-ReleaseFixtureCase' {
             @{ tag_name = 'v2.0.0'; draft = $false; prerelease = $true },
             @{ tag_name = 'v4'; draft = $false; prerelease = $false }
         )
-        $null = Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2'
+        $result = Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2'
         $script:prBody -split "`n" | Should -Contain "<!-- release-range: $script:squashSha...$script:mainSha -->"
+        $result.nextPatchTag | Should -BeExactly 'v1.10.1'
     }
 
     It 'refuses <Name> until main itself is the published stable source' -ForEach @(

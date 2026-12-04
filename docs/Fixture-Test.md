@@ -19,7 +19,7 @@ or `src/`. It runs when the pull request opens, reopens, or gets a new head comm
 After the first verified legacy and candidate pair, set the producer Actions variable `RELEASE_FIXTURE_PR_TESTS` to `true`.
 This is a one-time setting. Until then, the automatic fixture job is skipped. Use the manual modes below for the first pair.
 
-The request workflow has no credentials, does not check out code, and sends no artifacts. **Fixture Test** runs from the
+The request workflow does not use credentials, check out code, or send artifacts. **Fixture Test** runs from the
 trusted producer workflow commit. It uses GitHub's request metadata and checks the pull request through the API. If the
 pull request moved or closed, the run fails before it requests the fixture write token. It does not use a newer head.
 
@@ -83,6 +83,8 @@ Fixture Test does not run all scenarios in one dispatch.
 The [fixture authorization](#fixture-authorization) also applies to this workflow.
 
 The `staged`, `one-step`, and `configured-default` push reports must include a stable tag. All other reports must use `tag: null`.
+For a patch release, the driver calculates the expected version from the greatest stable release before it opens the case.
+It refuses to merge if the candidate plans a different version. The push report must include the expected version and tag.
 
 Finish or close the open fixture pull request before you start another case. If you merge it, verify its push report before you start
 another case. If fixture `main` is not at the greatest published stable release source, complete an explicit patch case such as `staged`
