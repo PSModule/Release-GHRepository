@@ -11,7 +11,8 @@ action for each run.
 
 ## Requirements
 
-1. **Automatic start.** A pull request commit starts the verification. The exact producer commit SHA is the code under test.
+1. **Automatic start.** Opening or updating a same-repository producer pull request starts verification of its exact
+   head SHA. A fork or a moving branch name must not select code for the fixture.
 2. **Isolation and initial state.** The tests run in a test repository that is separate from production. Before each run,
    the harness checks that this repository is in the expected clean state, and it fails if it is not.
 3. **Case matrix.** A fixed, deterministic set of scenarios runs. Each scenario uses real GitHub pull request events and
@@ -26,8 +27,9 @@ action for each run.
    production. A candidate job may publish releases and tags only in its own isolated fixture, with a least-privilege token
    scoped to that fixture.
 7. **Visible failure.** Stale, missing, failed, or timed-out evidence fails the run.
-8. **Producer-owned fixtures.** This repository owns the versioned fixture seeds, scenario definitions, and expected
-   results. Tests use an exact trusted revision of them.
+8. **Producer-owned fixtures.** This repository is the source for fixture workflows, code, scenario definitions, and
+   expected results. Make those contributions here. The test repository runs a copy of the trusted revision and stores
+   runtime case data. It is not a second source for code changes.
 
 ## Design decision
 
@@ -37,10 +39,11 @@ repositories remain possible later. Any design must meet requirements 1 to 8.
 
 ## Status of the static design
 
-These three items are different. Do not treat one as proof of another.
+These items are different. Do not treat one as proof of another.
 
 | Item | Meaning | Status |
 | --- | --- | --- |
 | Seed ownership | This repository holds the versioned trusted fixture files in `fixtures/release-fixture/seed`. The write path fails if fixture `main` differs from them. | Implemented as a preflight. It checks the seed. It does not copy the seed to the fixture. |
 | One-time authorization | Protect the fixture branch while allowing Shelly to bypass review only on fixture pull requests. | The [fixture rulesets](Fixture-Test.md#fixture-authorization) are active. The live automated merge and release still need verification. |
-| Automatic repeatable matrix | One producer commit runs the whole case matrix, in order, with cleanup between cases. | Missing. Today a maintainer dispatches one scenario. |
+| Automatic candidate check | A producer code change requests a case for its exact pull request head. | The opt-in workflow runs `one-step` after the [initial rollout](Fixture-Test.md#test-a-producer-pull-request-automatically). The live run still needs verification. |
+| Automatic repeatable matrix | One producer commit runs the whole case matrix, in order, with cleanup between cases. | Missing. The current automatic workflow runs one patch case. |

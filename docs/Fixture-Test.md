@@ -8,20 +8,40 @@ Rollout order:
 1. Land the harness on producer `main` before [#109](https://github.com/PSModule/Release-GHRepository/pull/109).
 2. Run the legacy baseline from producer `main` and verify the release in the fixture repository.
 3. Test the exact #109 candidate before merging it. Adapt the fixture matrix as needed. Do not weaken the legacy assertions.
+4. After the first pair passes, enable the [automatic check](#test-a-producer-pull-request-automatically).
+
+## Test a producer pull request automatically
+
+Open release code pull requests in `PSModule/Release-GHRepository` against `main`. Do not open them in the fixture
+repository or from a fork. The **Fixture Candidate Request** workflow starts when a pull request changes `action.yml`
+or `src/`. It runs when the pull request opens, reopens, or gets a new head commit.
+
+After the first verified legacy and candidate pair, set the producer Actions variable `RELEASE_FIXTURE_PR_TESTS` to `true`.
+This is a one-time setting. Until then, the automatic fixture job is skipped. Use the manual modes below for the first pair.
+
+The request workflow has no credentials, does not check out code, and sends no artifacts. **Fixture Test** runs from the
+trusted producer workflow commit. It uses GitHub's request metadata and checks the pull request through the API. If the
+pull request moved or closed, the run fails before it requests the fixture write token. It does not use a newer head.
+
+The driver writes a case file with the exact producer SHA. GitHub then runs the fixture workflows in
+`PSModule/Release-GHRepository-Test`. Those workflows check out the producer action at that SHA. Only the fixture runs
+the candidate action. No fork, branch name input, or fixture dispatch is necessary.
+
+The automatic run uses the `one-step` patch case. It does not run the full bump matrix or reset the fixture. The request job
+only starts the work. Check the **Fixture Test** run summary for the producer pull request, exact SHA, fixture pull request,
+and release evidence. For an already-open pull request, use the manual `candidate_pr` input to test its current head.
 
 ## Trusted fixture seed
 
-This repository owns the trusted fixture files in `fixtures/release-fixture/seed`. They are the workflows, the scenario
-contract, and the runner, oracle, and baseline scripts with their tests. The seed is the exact content of fixture `main` at
-`d1a37576ffdb4be89cc183df6a5700d3e2769d9c`. Runtime case data (`tests/cases/`) and other files, such as the README, are not
-part of the seed.
+This repository owns the fixture workflows, scenario contract, runner, oracle, and baseline scripts with their tests.
+The seed in `fixtures/release-fixture/seed` contains the exact trusted files from fixture `main` at
+`d1a37576ffdb4be89cc183df6a5700d3e2769d9c`. Make changes to these files in a producer pull request. After approval, update
+the runtime copy in the fixture repository to match. Do not make independent code changes in the fixture repository.
 
-Before it writes a case, the driver reads the file list of fixture `main` and compares each trusted file (`.github/workflows/`,
-`tests/`, and `tests-baseline/`, except `tests/cases/`) with the seed by git blob SHA. A missing, changed, or extra file fails the
-run before any write. The check uses the seed in the producer commit that runs the workflow. The preflight reads and does not
-repair the fixture. To change a trusted fixture file, change the seed in a producer pull request, and then update the fixture
-`main` to match it. The merge of an open case, including the resume of a legacy case, runs the same check on the case head before
-it merges, so a resumed case with changed trusted files is refused. Path matching is case-sensitive and includes hidden paths.
+Before it writes a case, the driver compares the fixture tree with the producer seed by path, file mode, and Git blob SHA.
+Only known repository metadata, such as the README, and regular `tests/cases/<run>-<attempt>.json` files are exempt.
+A missing, changed, or unexpected file fails the run. The same check applies before a merge, including a legacy resume.
+Path matching is case-sensitive and includes hidden paths. The preflight does not repair the runtime copy.
 
 The seed files keep their exact bytes (`-text -whitespace` in `.gitattributes`). Do not reformat them.
 
@@ -58,7 +78,7 @@ uses a read-only token and links the final run for the exact squash commit. Do n
 
 The job fails visibly if the checks are stale, failed, cancelled, timed out, or missing, or if the head changed. It then leaves the open
 fixture pull request for inspection. Close it, or fix the cause and finish it, before you start another case.
-Fixture Test does not run all scenarios in one dispatch and has no push trigger.
+Fixture Test does not run all scenarios in one dispatch.
 
 The [fixture authorization](#fixture-authorization) also applies to this workflow.
 
