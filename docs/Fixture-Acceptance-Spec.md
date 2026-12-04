@@ -42,5 +42,5 @@ These three items are different. Do not treat one as proof of another.
 | Item | Meaning | Status |
 | --- | --- | --- |
 | Seed ownership | This repository holds the versioned trusted fixture files in `fixtures/release-fixture/seed`. The write path fails if fixture `main` differs from them. | Implemented as a preflight. It checks the seed. It does not copy the seed to the fixture. |
-| One-time authorization | An organization owner must replace the inherited ruleset for the fixture only, so the Shelly App can merge fixture pull requests without a person. | Not done. No workflow can do it. |
+| One-time authorization | Protect the fixture branch while allowing Shelly to bypass review only on fixture pull requests. | The [fixture rulesets](Fixture-Test.md#fixture-authorization) are active. The live automated merge and release still need verification. |
 | Automatic repeatable matrix | One producer commit runs the whole case matrix, in order, with cleanup between cases. | Missing. Today a maintainer dispatches one scenario. |
