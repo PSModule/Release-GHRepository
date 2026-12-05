@@ -44,6 +44,7 @@ These items are different. Do not treat one as proof of another.
 | Item | Meaning | Status |
 | --- | --- | --- |
 | Seed ownership | This repository holds the versioned trusted fixture files in `fixtures/release-fixture/seed`. The write path fails if fixture `main` differs from them. | Implemented as a preflight. It checks the seed. It does not copy the seed to the fixture. |
-| One-time authorization | Protect the fixture branch while allowing Shelly to bypass review only on fixture pull requests. | The [fixture rulesets](Fixture-Test.md#fixture-authorization) are active. The live automated merge and release still need verification. |
+| One-time authorization | Protect the fixture branch while allowing Shelly to bypass review only on fixture pull requests. | The [fixture rulesets](Fixture-Test.md#fixture-authorization) are active. Fixture PR 8 verified the legacy squash and release. The candidate pair remains unverified. |
 | Automatic candidate check | A producer code change requests a case for its exact pull request head. | The opt-in workflow runs `one-step` after the [initial rollout](Fixture-Test.md#test-a-producer-pull-request-automatically). The live run still needs verification. |
+| Published legacy scenarios | Exercise the v2.0.3 caller contract with real pull request events. | The [legacy lane](Fixture-Test.md#test-documented-v203-behavior) runs one selected case per dispatch. Seed rollout, label setup, and live verification are pending. |
 | Automatic repeatable matrix | One producer commit runs the whole case matrix, in order, with cleanup between cases. | Missing. The current automatic workflow runs one patch case. |

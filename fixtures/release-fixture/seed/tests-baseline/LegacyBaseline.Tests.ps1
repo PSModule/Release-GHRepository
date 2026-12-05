@@ -28,12 +28,17 @@ Describe 'Pinned v2.0.3 baseline with the legacy inputs' {
         $result.Writes[1] | Should -BeExactly $push
     }
 
-    It 'bumps the patch of the latest stable release' {
+    It 'bumps the latest stable release to <Tag> for <Label>' -ForEach @(
+        @{ Label = 'release:patch'; Tag = 'v1.2.4' }
+        @{ Label = 'release:minor'; Tag = 'v1.3.0' }
+        @{ Label = 'release:major'; Tag = 'v2.0.0' }
+    ) {
         $latest = @{ tagName = 'v1.2.3'; isLatest = $true; isDraft = $false; isPrerelease = $false; name = 'v1.2.3' }
-        $result = Invoke-LegacyAction -ActionPath $actionPath -Inputs $legacyInputs -Releases @($latest) `
-            -PullRequest (New-LegacyPullRequest -Label 'release:patch')
+        $labels = @{ MinorLabels = 'release:minor'; MajorLabels = 'release:major' }
+        $result = Invoke-LegacyAction -ActionPath $actionPath -Inputs ($legacyInputs + $labels) -Releases @($latest) `
+            -PullRequest (New-LegacyPullRequest -Label $Label)
 
-        $result.Writes[0] | Should -BeLike 'gh release create v1.2.4 *'
+        $result.Writes[0] | Should -BeLike "gh release create $Tag *"
         $result.Writes | Should -HaveCount 2
     }
 
@@ -57,7 +62,7 @@ Describe 'Pinned v2.0.3 baseline with the legacy inputs' {
     It 'tries to recreate the latest release without a decision, which gh rejects in a real run' {
         $latest = @{ tagName = 'v1.2.3'; isLatest = $true; isDraft = $false; isPrerelease = $false; name = 'v1.2.3' }
         $result = Invoke-LegacyAction -ActionPath $actionPath -Inputs $legacyInputs -Releases @($latest) `
-            -PullRequest (New-LegacyPullRequest -Label 'release:skip')
+            -PullRequest (New-LegacyPullRequest)
 
         $result.Writes[0] | Should -BeLike 'gh release create v1.2.3 *'
     }
@@ -104,12 +109,57 @@ Describe 'Pinned v2.0.3 defaults that the legacy inputs turn off' {
         $result.Writes | Should -Contain 'git tag -f v0 main'
         $result.Writes | Should -Contain 'git tag -f v0.0 main'
     }
+
+    It 'uses the PR title as the release name and requests generated notes when both note inputs are off' {
+        $callerInputs = $legacyInputs + @{
+            UsePRTitleAsReleaseName = 'true'; UsePRTitleAsNotesHeading = 'false'; UsePRBodyAsReleaseNotes = 'false'
+        }
+        $result = Invoke-LegacyAction -ActionPath $actionPath -Inputs $callerInputs `
+            -PullRequest (New-LegacyPullRequest -Label 'release:patch')
+
+        $result.Writes[0] | Should -BeExactly 'gh release create v0.0.1 --title Synthetic fixture change --generate-notes'
+    }
+
+    It 'selects cleanup by branch-name substring, even for a record not marked prerelease' {
+        $pr = New-LegacyPullRequest -Merged $false
+        $releases = @(
+            @{ tagName = 'v1.2.4-releasefixture11.1'; isLatest = $false; isPrerelease = $true }
+            @{ tagName = 'archive-releasefixture11'; isLatest = $false; isPrerelease = $false }
+            @{ tagName = 'v1.2.4-anotherbranch.1'; isLatest = $false; isPrerelease = $true }
+        )
+        $result = Invoke-LegacyAction -ActionPath $actionPath -PullRequest $pr -Releases $releases
+
+        $result.Writes | Should -HaveCount 2
+        $result.Writes | Should -Contain 'gh release delete v1.2.4-releasefixture11.1 --cleanup-tag --yes'
+        $result.Writes | Should -Contain 'gh release delete archive-releasefixture11 --cleanup-tag --yes'
+    }
+}
+
+Describe 'Pinned v2.0.3 pull request prerelease' {
+    It 'requests the same counter on labeled and synchronize events and uses the default PR notes' {
+        $pr = New-LegacyPullRequest -Label 'prerelease' -Merged $false
+        $pr.state = 'open'
+        $latest = @{ tagName = 'v1.2.3'; isLatest = $true; isDraft = $false; isPrerelease = $false }
+        $prerelease = @{ tagName = 'v1.2.4-releasefixture11.1'; isLatest = $false; isDraft = $false; isPrerelease = $true }
+        $cases = @{
+            labeled     = @($latest)
+            synchronize = @($latest, $prerelease)
+        }
+        foreach ($activity in $cases.Keys) {
+            $result = Invoke-LegacyAction -ActionPath $actionPath -PullRequest $pr -Action $activity -Releases $cases[$activity]
+            $result.Writes | Should -HaveCount 2
+            $result.Writes[0] | Should -BeExactly (
+                "gh release create v1.2.4-releasefixture11.1 --title v1.2.4-releasefixture11.1 --notes " +
+                "# Synthetic fixture change (#3)`n`nSynthetic body. --target release-fixture/1-1 --prerelease"
+            )
+            $result.Writes[1] | Should -BeLike 'gh pr comment 3 *v1.2.4-releasefixture11.1*'
+        }
+    }
 }
 
 Describe 'Pinned v2.0.3 configuration file' {
     It 'overrides the workflow inputs when the file is present' {
-        $file = Join-Path $TestDrive 'auto-release.yml'
-        Set-Content -LiteralPath $file -Value 'AutoPatching: true'
+        $file = Join-Path $PSScriptRoot '..\tests\config\legacy-auto-release.yml'
         $result = Invoke-LegacyAction -ActionPath $actionPath -PullRequest (New-LegacyPullRequest) `
             -Inputs ($legacyInputs + @{ ConfigurationFile = $file })
 

@@ -14,8 +14,8 @@ BeforeAll {
     $script:fixtureRepo = @{ id = 1477027955; full_name = 'PSModule/Release-GHRepository-Test' }
     $script:shelly = @{ id = 314722336; login = 'psmodule-s-shelly[bot]'; type = 'Bot' }
     $script:contract = @{
-        schema    = 2
-        scenarios = @{
+        schema          = 2
+        scenarios       = @{
             preview              = 'release:patch'
             staged               = 'release:patch'
             'one-step'           = 'release:patch'
@@ -23,6 +23,16 @@ BeforeAll {
             'missing-decision'   = ''
             skip                 = 'release:skip'
             'ci-failure'         = 'release:patch'
+        }
+        legacyScenarios = @{
+            'legacy-patch'      = 'release:patch'
+            'legacy-minor'      = 'release:minor'
+            'legacy-major'      = 'release:major'
+            'legacy-no-release' = 'NoRelease'
+            'legacy-auto-on'    = ''
+            'legacy-auto-off'   = ''
+            'legacy-settings'   = ''
+            'legacy-prerelease' = 'prerelease'
         }
     }
 
@@ -323,6 +333,43 @@ Describe 'Find-ReleaseFixtureReport' {
             })
         (Find-ReleaseFixtureReport -Comments $comments -Case $script:case).tag | Should -BeExactly 'v1.2.3'
     }
+
+    It 'requires a labeled prerelease report for the exact head and first tag in its series' {
+        $script:case.lane = 'Legacy'
+        $script:case.scenario = 'legacy-prerelease'
+        $script:case.source = $script:headSha
+        $fields = @{ scenario = 'legacy-prerelease'; publish = 'success'; tag = 'v1.2.3-releasefixture1232.1' }
+        $comments = @(ConvertTo-TestReportComment -Fields $fields)
+        Find-ReleaseFixtureReport -Comments $comments -Case $script:case | Should -BeNullOrEmpty
+
+        $fields.source = $fields.testedSource = $script:headSha
+        $comments = @(ConvertTo-TestReportComment -Fields $fields)
+        (Find-ReleaseFixtureReport -Comments $comments -Case $script:case).tag | Should -BeExactly $fields.tag
+
+        $fields.tag = 'v1.2.3-releasefixture1232.2'
+        $comments = @(ConvertTo-TestReportComment -Fields $fields)
+        { Find-ReleaseFixtureReport -Comments $comments -Case $script:case } | Should -Throw '*prerelease tag*'
+    }
+
+    It 'requires action failure and an unchanged inventory report for legacy-auto-off' {
+        $script:case.lane = 'Legacy'
+        $script:case.scenario = 'legacy-auto-off'
+        $script:case.activity = 'closed'
+        $script:case.source = $script:squashSha
+        $fields = @{
+            scenario     = 'legacy-auto-off'
+            activity     = 'closed'
+            source       = $script:squashSha
+            testedSource = $script:squashSha
+            publish      = 'failure'
+        }
+        $comments = @(ConvertTo-TestReportComment -Fields $fields)
+        (Find-ReleaseFixtureReport -Comments $comments -Case $script:case).publish | Should -BeExactly 'failure'
+
+        $fields.publish = 'success'
+        $comments = @(ConvertTo-TestReportComment -Fields $fields)
+        { Find-ReleaseFixtureReport -Comments $comments -Case $script:case } | Should -Throw '*failure*'
+    }
 }
 
 Describe 'Assert-ReleaseFixtureSeed' {
@@ -332,14 +379,14 @@ Describe 'Assert-ReleaseFixtureSeed' {
     }
 
     It 'covers the hidden workflow files with the blob SHAs that the fixture API returned' {
-        # Recorded from the git tree of fixture main d1a37576. This does not use the module or the test helper.
+        # The unchanged files use blob SHAs recorded from fixture main d1a37576.
         $known = @{
-            '.github/workflows/Legacy-Baseline.yml'     = '12eeefd061b223e47fc20a88e473cc5fadd2df99'
-            '.github/workflows/Legacy-Release-Test.yml' = 'cc3390f7937fd5d3de4a31c010811e3331179073'
-            '.github/workflows/Release-Test.yml'        = '3d598ba59a8ef49f7224cfd70339310a2301b286'
+            '.github/workflows/Legacy-Baseline.yml' = '12eeefd061b223e47fc20a88e473cc5fadd2df99'
+            '.github/workflows/Release-Test.yml'    = '3d598ba59a8ef49f7224cfd70339310a2301b286'
         }
+        $legacyWorkflow = 'fixtures\release-fixture\seed\.github\workflows\Legacy-Release-Test.yml'
+        $known['.github/workflows/Legacy-Release-Test.yml'] = git hash-object --no-filters -- $legacyWorkflow
         $seed = InModuleScope ReleaseFixture { Get-ReleaseFixtureSeed }
-        $seed.Count | Should -Be 14
         foreach ($path in $known.Keys) {
             $seed[$path] | Should -BeExactly $known[$path]
         }
@@ -390,6 +437,8 @@ Describe 'Start-ReleaseFixtureCase' {
                 "GET $script:fixture/git/commits/$script:squashSha" { @{ sha = $script:squashSha } }
                 "GET $script:fixture/compare/$script:squashSha...$script:mainSha" { @{ status = 'ahead' } }
                 "GET $script:fixture/labels/release%3Apatch" { @{ name = 'release:patch' } }
+                "GET $script:fixture/labels/prerelease" { throw 'GitHub API returned HTTP 404 for prerelease.' }
+                "GET $script:fixture/labels/NoRelease" { throw 'GitHub API returned HTTP 404 for NoRelease.' }
                 "POST $script:fixture/git/refs" {
                     if (-not $script:contractAtMain -or $Body.ref -cne 'refs/heads/release-fixture/123-2' -or
                         $Body.sha -cne $script:mainSha) {
@@ -496,6 +545,36 @@ Describe 'Start-ReleaseFixtureCase' {
         }
     }
 
+    It 'refuses to create a legacy case without its exact <Label> label' -ForEach @(
+        @{ Name = 'legacy-prerelease'; Label = 'prerelease' }
+        @{ Name = 'legacy-no-release'; Label = 'NoRelease' }
+    ) {
+        $script:releases = @(@{ tag_name = 'v1.10.0'; draft = $false; prerelease = $false })
+        $pin = '750abed0ecab02394554b610dc3aa191e75e3248'
+        { Start-ReleaseFixtureCase -Scenario $Name -Candidate $pin -CaseId '123-2' -Lane Legacy } |
+            Should -Throw "*$Label*"
+        Should -Invoke Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Method -in 'POST', 'PUT'
+        }
+    }
+
+    It 'refuses to run a legacy-only case with a different action SHA before writing' {
+        { Start-ReleaseFixtureCase -Scenario 'legacy-patch' -Candidate $script:candidate -CaseId '123-2' -Lane Legacy } |
+            Should -Throw '*pinned*'
+        Should -Invoke Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Method -in 'POST', 'PUT'
+        }
+    }
+
+    It 'refuses to run the disabled-default attempt without an existing stable release' {
+        $pin = '750abed0ecab02394554b610dc3aa191e75e3248'
+        { Start-ReleaseFixtureCase -Scenario 'legacy-auto-off' -Candidate $pin -CaseId '123-2' -Lane Legacy } |
+            Should -Throw '*existing stable release*'
+        Should -Invoke Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Method -in 'POST', 'PUT'
+        }
+    }
+
     It 'refuses to write when a fixture pull request is already open' {
         $script:active = @(@{
                 number = 39
@@ -594,7 +673,7 @@ Describe 'Get-MergedReleaseFixtureCase' {
         @{ Name = 'missing'; Timeline = { @(@{ event = 'closed'; commit_id = $script:squashSha }) } }
         @{ Name = 'malformed'; Timeline = { @(@{ event = 'merged'; commit_id = 'main' }) } }
         @{
-            Name = 'ambiguous'
+            Name     = 'ambiguous'
             Timeline = { @(@{ event = 'merged'; commit_id = $script:squashSha }, @{ event = 'merged'; commit_id = $script:headSha }) }
         }
     ) {

@@ -127,6 +127,7 @@ Describe 'Deterministic fixture merge' {
             payload = @{ scenario = 'one-step'; candidate = $script:baseline }
             merge   = @{ merged = $true; sha = $script:squash }
             close   = @{ state = 'closed'; merged = $false }
+            tagSha  = $script:head
         }
 
         Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
@@ -140,6 +141,8 @@ Describe 'Deterministic fixture merge' {
                 '\AGET /pulls/6\z' { return $state.pull }
                 '\AGET /issues/6/timeline\z' { return @{ event = 'merged'; commit_id = $script:squash } }
                 '\AGET /git/ref/heads/main\z' { return @{ object = @{ type = 'commit'; sha = $state.main } } }
+                '\AGET /git/ref/tags/' { return @{ object = @{ type = 'commit'; sha = $state.tagSha } } }
+                '\AGET /git/commits/(?<sha>[0-9a-f]{40})\z' { return @{ sha = $Matches.sha } }
                 '\AGET /git/trees/(?<sha>[0-9a-f]{40})\?recursive=1\z' { return $state.tree }
                 '\AGET /actions/workflows/Release-Test\.yml/runs\?event=pull_request&head_sha=[0-9a-f]{40}&per_page=100\z' {
                     return @{ total_count = $state.runs.Count; workflow_runs = @($state.runs) }
@@ -420,6 +423,60 @@ Describe 'Deterministic fixture merge' {
         }
     }
 
+    Describe 'Invoke-ReleaseFixtureLegacyScenario' {
+        BeforeEach {
+            Mock Start-ReleaseFixtureCase -ModuleName ReleaseFixture { @{ number = 6; head = $script:head; url = 'https://example.invalid' } }
+            Mock Add-ReleaseFixtureLabel -ModuleName ReleaseFixture {}
+            Mock Wait-ReleaseFixtureReport -ModuleName ReleaseFixture {
+                @{ run = 'https://github.com/PSModule/Release-GHRepository-Test/actions/runs/1'; tag = $script:reportTag }
+            }
+        }
+
+        It 'verifies the prerelease at the exact head and closes without merging' {
+            $script:repo.payload.scenario = 'legacy-prerelease'
+            $script:repo.pull.labels = @(@{ name = 'prerelease' })
+            $script:reportTag = 'v1.2.4-releasefixture1231.1'
+
+            $result = Invoke-ReleaseFixtureLegacyScenario -Scenario legacy-prerelease -CaseId '123-1' -TimeoutSeconds 1 -Confirm:$false
+
+            Should -Invoke Wait-ReleaseFixtureReport -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
+                $Case.head -ceq $script:head -and $Case.source -ceq $script:head -and $Case.activity -ceq 'labeled'
+            }
+            $result.case.source | Should -BeExactly $script:head
+            $writes = @($script:calls | Where-Object Method -NE 'GET')
+            $writes.Method | Should -BeExactly 'PATCH'
+            $writes.Path | Should -BeExactly "$script:fixtureApi/pulls/6"
+        }
+
+        It 'leaves a prerelease pull request open when its tag points elsewhere' {
+            $script:repo.payload.scenario = 'legacy-prerelease'
+            $script:repo.pull.labels = @(@{ name = 'prerelease' })
+            $script:reportTag = 'v1.2.4-releasefixture1231.1'
+            $script:repo.tagSha = $script:mainSha
+
+            { Invoke-ReleaseFixtureLegacyScenario -Scenario legacy-prerelease -CaseId '123-1' -TimeoutSeconds 1 -Confirm:$false } |
+                Should -Throw '*exact tested commit*'
+            @($script:calls | Where-Object Method -NE 'GET').Count | Should -Be 0
+        }
+
+        It 'squash merges an explicit minor case with the exact head after the checks' {
+            $script:repo.payload.scenario = 'legacy-minor'
+            $script:repo.pull.labels = @(@{ name = 'release:minor' })
+            $script:reportTag = 'v1.3.0'
+            $script:repo.tagSha = $script:squash
+
+            $result = Invoke-ReleaseFixtureLegacyScenario -Scenario legacy-minor -CaseId '123-1' -TimeoutSeconds 1 -Confirm:$false
+
+            Should -Invoke Start-ReleaseFixtureCase -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
+                $Candidate -ceq $script:baseline -and $Lane -ceq 'Legacy'
+            }
+            $result.case.source | Should -BeExactly $script:squash
+            $writes = @($script:calls | Where-Object Method -NE 'GET')
+            $writes.Method | Should -BeExactly 'PUT'
+            $writes.Body.sha | Should -BeExactly $script:head
+        }
+    }
+
     Describe 'Merge-ReleaseFixtureCase' {
         It 'binds the squash merge to the approved head and verifies the squash' {
             $merged = Merge-ReleaseFixtureCase -PullRequest 6 -ExpectedHead $script:head -Lane Legacy -TimeoutSeconds 1 -PollSeconds 0 -Confirm:$false
@@ -534,6 +591,20 @@ Describe 'Deterministic fixture merge' {
                 $CaseId -ceq '123-3' -and $LegacyPullRequest -ceq '6' -and $LegacyHead -ceq ('0' * 40)
             }
             Get-Content -LiteralPath $script:summary -Raw | Should -Match 'legacy_pr=6'
+        }
+
+        It 'dispatches a selected legacy scenario without baseline resume inputs' {
+            Mock Invoke-ReleaseFixtureLegacyScenario {
+                @{ case = @{ candidate = 'c'; source = 's' }; report = @{ tag = 'v1.3.0' } }
+            }
+            Invoke-TestFixtureDriver -Parameters @{ Mode = 'RunLegacy'; Scenario = 'legacy-minor'; Confirm = $false }
+            Should -Invoke Invoke-ReleaseFixtureLegacyScenario -Times 1 -Exactly -ParameterFilter {
+                $CaseId -ceq '123-3' -and $Scenario -ceq 'legacy-minor'
+            }
+            Get-Content -LiteralPath $script:summary -Raw | Should -Match 'Scenario: legacy-minor .* Tag: v1.3.0'
+            { Invoke-TestFixtureDriver -Parameters @{ Mode = 'RunLegacy'; Scenario = 'legacy-minor'; LegacyPullRequest = '6'; Confirm = $false } } |
+                Should -Throw '*fresh case*'
+            Should -Invoke Invoke-ReleaseFixtureLegacyScenario -Times 1 -Exactly
         }
 
         It 'runs one scenario with the run and attempt as the case ID and writes the summary' {
