@@ -97,6 +97,7 @@ jobs:
     outputs:
       before: ${{ steps.gate.outputs.before }}
       expectedTag: ${{ steps.gate.outputs.expectedTag }}
+      duplicateTag: ${{ steps.gate.outputs.duplicateTag }}
     steps:
       - name: Check out the exact source commit
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -113,18 +114,6 @@ jobs:
           FIXTURE_CASE_ID: ${{ needs.Select.outputs.caseId }}
           FIXTURE_SCENARIO: ${{ needs.Select.outputs.scenario }}
         run: ./tests/Invoke-LegacyFixture.ps1 -Stage Gate
-
-      - name: Confirm the disabled-default case can reach the legacy action with a read-only token
-        if: ${{ needs.Select.outputs.scenario == 'legacy-auto-off' }}
-        uses: PSModule/Release-GHRepository@750abed0ecab02394554b610dc3aa191e75e3248  # v2.0.3
-        env:
-          GH_TOKEN: ${{ github.token }}
-        with:
-          AutoPatching: 'false'
-          AutoCleanup: 'false'
-          CreateMajorTag: 'false'
-          CreateMinorTag: 'false'
-          WhatIf: 'true'
 
   Publish:
     name: Run the legacy action on the squash
@@ -154,6 +143,7 @@ jobs:
           FIXTURE_SCENARIO: ${{ needs.Select.outputs.scenario }}
           FIXTURE_BEFORE: ${{ needs.Gate.outputs.before }}
           FIXTURE_EXPECTED_TAG: ${{ needs.Gate.outputs.expectedTag }}
+          FIXTURE_DUPLICATE_TAG: ${{ needs.Gate.outputs.duplicateTag }}
         run: ./tests/Invoke-LegacyFixture.ps1 -Stage Recheck
 
       - name: Run with the default AutoPatching and IgnoreLabels inputs
@@ -227,6 +217,7 @@ jobs:
     if: ${{ !cancelled() && needs.Select.result == 'success' && needs.Select.outputs.caseId != '' }}
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
       pull-requests: write
     steps:
@@ -248,6 +239,7 @@ jobs:
           FIXTURE_SOURCE: ${{ needs.Select.outputs.source }}
           FIXTURE_BEFORE: ${{ needs.Gate.outputs.before }}
           FIXTURE_EXPECTED_TAG: ${{ needs.Gate.outputs.expectedTag }}
+          FIXTURE_DUPLICATE_TAG: ${{ needs.Gate.outputs.duplicateTag }}
           FIXTURE_CI: ${{ needs.CI.result }}
           FIXTURE_TESTED_SHA: ${{ needs.CI.outputs.testedSha }}
           FIXTURE_PUBLISH: ${{ needs.Select.outputs.scenario == 'legacy-prerelease' && needs.Prerelease.result || needs.Publish.outputs.outcome }}

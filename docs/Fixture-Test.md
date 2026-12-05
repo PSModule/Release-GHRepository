@@ -266,7 +266,7 @@ minor case starts with a nonzero patch, and the major case starts with both a no
 | Order | `legacy_scenario` | PR label | Expected result |
 | --- | --- | --- | --- |
 | 1 | `legacy-no-release` | `NoRelease` | Action succeeds without a release or tag write, even with the default `AutoPatching` on. |
-| 2 | `legacy-auto-off` | None | The action tries the existing stable version. Require a successful read-only `WhatIf` control, a failed action step, and no inventory change. |
+| 2 | `legacy-auto-off` | None | The action tries the existing stable version. Require the exact action step to show GitHub's duplicate-tag rejection and an unchanged inventory. |
 | 3 | `legacy-patch` | `release:patch` | Explicit patch bump with `AutoPatching` off. |
 | 4 | `legacy-minor` | `release:minor` | Minor bump and patch reset, with `AutoPatching` off. |
 | 5 | `legacy-auto-on` | None | The omitted `AutoPatching` input defaults to on and creates a patch release. |
@@ -282,7 +282,7 @@ checks that no other release or tag changed.
 
 For every case, retain the producer run, fixture PR and bot report, fixture run, action SHA, and tested commit. Keep the
 release and exact tag target when the case publishes. For no-write cases, retain the `tag: null` and successful oracle
-verdict; for `legacy-auto-off`, also retain the action failure. Keep the prerelease comment as evidence.
+verdict; for `legacy-auto-off`, also retain the rejected tag (`duplicateTag`) and the action step log. Keep the prerelease comment as evidence.
 
 The default `NoRelease` ignore label is not `release:skip`. v2.0.3 accepts configured bump-label names, but recognizes only
 the literal `prerelease` label for prerelease mode. It has no `DefaultBump`, plan handoff, or staging-push mode. The

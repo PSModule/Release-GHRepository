@@ -197,6 +197,7 @@ Describe 'Legacy workflow contract' {
             "CreateMinorTag: 'false'", 'PatchLabels: release:patch', "WhatIf: 'false'") {
             $workflow | Should -Match ([regex]::Escape($setting))
         }
+
         $workflow | Should -Not -Match '(?m)^\s+(Mode|ReleasePlan|DefaultBump):'
         (Join-Path $PSScriptRoot '..\.github\auto-release.yml') | Should -Not -Exist
     }
@@ -227,5 +228,33 @@ Describe 'Legacy workflow contract' {
             "'psmodule-s-shelly[bot]'", "'release-fixture/'") {
             $workflow | Should -Match ([regex]::Escape($guard))
         }
+    }
+}
+
+Describe 'Legacy duplicate-release log evidence' {
+    BeforeEach {
+        $script:attempt = @(
+            '2026-12-05T00:53:56.5844696Z gh release create v1.2.10 --title v1.2.10 --notes # Test release fixture'
+            '2026-12-05T00:53:56.5844700Z'
+            '2026-12-05T00:53:56.5844710Z Synthetic case notes'
+        ) -join "`n"
+        $script:rejection = @(
+            "2026-12-05T00:53:57.1000000Z HTTP 422: Validation Failed (https://api.github.com/repos/$repository/releases)"
+            '2026-12-05T00:53:57.1000010Z Release.tag_name already exists'
+        ) -join "`n"
+    }
+
+    It 'recognizes the duplicate rejection after the action tries the exact stable tag' {
+        { Assert-LegacyDuplicateReleaseRejection -Tag 'v1.2.10' -Log "$attempt`n$rejection" } | Should -Not -Throw
+    }
+
+    It 'rejects <Name> instead of treating it as duplicate-release evidence' -ForEach @(
+        @{ Name = 'an authentication error'; Change = { "$attempt`n2026-12-05T00:53:57.1000000Z HTTP 403: Forbidden" } }
+        @{ Name = 'another validation error'; Change = { "$attempt`n$($rejection.Replace('already exists', 'is invalid'))" } }
+        @{ Name = 'an attempt for another version'; Change = { "$($attempt.Replace('v1.2.10', 'v1.2.11'))`n$rejection" } }
+        @{ Name = 'an earlier duplicate error'; Change = { "$rejection`n$attempt" } }
+    ) {
+        $log = & $Change
+        { Assert-LegacyDuplicateReleaseRejection -Tag 'v1.2.10' -Log $log } | Should -Throw '*because the release tag already exists*'
     }
 }

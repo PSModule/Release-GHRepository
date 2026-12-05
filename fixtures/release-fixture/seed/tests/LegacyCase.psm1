@@ -193,5 +193,36 @@ function Get-LegacyExpectedTag {
     $expected
 }
 
-Export-ModuleMember -Function Get-LegacyFixtureCase, Get-LegacyExpectedTag, Test-LegacyCase
+function Assert-LegacyDuplicateReleaseRejection {
+    <#
+    .SYNOPSIS
+    Requires GitHub to reject the pinned action's attempt to create the existing release.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z')]
+        [string] $Tag,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Log
+    )
+
+    # Between the command and the response, GitHub records the rest of the multiline release notes.
+    $lines = $Log -split '\r?\n' -creplace '^\S+Z ', '' -replace '\x1b\[[0-9;]*m', ''
+    $attempt = '^gh release create {0} --title {0} --notes ' -f [regex]::Escape($Tag)
+    $rejection = '^HTTP 422: Validation Failed \(https://api\.github\.com/repos/{0}/releases\)$' -f [regex]::Escape($script:Repository)
+    $attempted = $false
+    for ($index = 0; $index -lt ($lines.Count - 1); $index++) {
+        if ($lines[$index] -cmatch '^gh release create ') {
+            $attempted = $lines[$index] -cmatch $attempt
+        } elseif ($attempted -and $lines[$index] -cmatch $rejection -and $lines[$index + 1] -ceq 'Release.tag_name already exists') {
+            return
+        }
+    }
+    throw "Expected GitHub to reject [$Tag] because the release tag already exists."
+}
+
+Export-ModuleMember -Function Get-LegacyFixtureCase, Get-LegacyExpectedTag, Test-LegacyCase, Assert-LegacyDuplicateReleaseRejection
 

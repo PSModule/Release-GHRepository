@@ -75,6 +75,33 @@ function Get-CaseFile {
     $content -join "`n"
 }
 
+function Get-LegacyPublishStepLog {
+    <#
+    .SYNOPSIS
+    Reads the exact publish step log from this run and attempt.
+    #>
+    if ($env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]*\z' -or $env:GITHUB_RUN_ATTEMPT -cnotmatch '\A[1-9][0-9]*\z') {
+        throw 'The duplicate-release case requires a valid workflow run and attempt.'
+    }
+    $runPath = "repos/$repository/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs"
+    $jobs = @(Get-GitHubCollection -Resource $runPath | ForEach-Object { $_.jobs } |
+            Where-Object { $_.name -ceq 'Run the legacy action on the squash' })
+    if ($jobs.Count -ne 1 -or $jobs[0].id -le 0 -or $jobs[0].status -cne 'completed' -or $jobs[0].conclusion -cne 'success' -or
+        $jobs[0].head_sha -cne $env:FIXTURE_HEAD -or $jobs[0].run_id -ne $env:GITHUB_RUN_ID -or $jobs[0].run_attempt -ne $env:GITHUB_RUN_ATTEMPT) {
+        throw 'Could not identify the completed publishing job for this run, attempt, and head.'
+    }
+    $steps = @($jobs[0].steps | Where-Object { $_.name -ceq 'Run with explicit labels or caller configuration' })
+    if ($steps.Count -ne 1 -or $steps[0].number -le 0 -or $steps[0].status -cne 'completed') {
+        throw 'Could not identify the legacy action step in the publishing job.'
+    }
+    $logUrl = "https://api.github.com/repos/$repository/actions/jobs/$($jobs[0].id)/steps/$($steps[0].number)/logs"
+    $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'X-GitHub-Api-Version' = '2026-03-10' }
+    # PowerShell drops Authorization when it follows the GitHub log download redirect.
+    $response = Invoke-WebRequest -Uri $logUrl -Headers $headers -MaximumRedirection 1 -AllowInsecureRedirect:$false `
+        -ConnectionTimeoutSeconds 20 -OperationTimeoutSeconds 20
+    $response.Content
+}
+
 $eventPayload = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
 $pullRequest = $eventPayload.pull_request
 $isPrerelease = $eventPayload.action -ceq 'labeled'
@@ -146,7 +173,8 @@ if ($Stage -cin 'Gate', 'Recheck') {
     $before = Get-ReleaseInventoryFingerprint -Inventory $inventory
     if ($Stage -ceq 'Recheck') {
         if ($env:FIXTURE_BEFORE -cnotmatch '\A[A-F0-9]{64}\z' -or $before -cne $env:FIXTURE_BEFORE -or
-            [string] $expectedTag -cne [string] $env:FIXTURE_EXPECTED_TAG) {
+            [string] $expectedTag -cne [string] $env:FIXTURE_EXPECTED_TAG -or
+            ($env:FIXTURE_SCENARIO -ceq 'legacy-auto-off' -and $latestTag -cne $env:FIXTURE_DUPLICATE_TAG)) {
             throw 'The release or tag inventory changed after the publication gate.'
         }
         if (-not $isPrerelease) {
@@ -159,6 +187,9 @@ if ($Stage -cin 'Gate', 'Recheck') {
             "before=$before"
             "expectedTag=$expectedTag"
         )
+        if ($env:FIXTURE_SCENARIO -ceq 'legacy-auto-off') {
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "duplicateTag=$latestTag"
+        }
     }
     return
 }
@@ -200,6 +231,10 @@ try {
         throw 'The gate did not supply an expected tag.'
     }
     Assert-ReleaseInventory -Before $env:FIXTURE_BEFORE -After $after -Source $report.source -ExpectedTag $tag -Prerelease:$isPrerelease
+    if ($report.scenario -ceq 'legacy-auto-off') {
+        Assert-LegacyDuplicateReleaseRejection -Tag $env:FIXTURE_DUPLICATE_TAG -Log (Get-LegacyPublishStepLog)
+        $report.duplicateTag = $env:FIXTURE_DUPLICATE_TAG
+    }
     if ($isPrerelease) {
         Assert-OpenPrereleaseHead
         $body = "The release [$tag]($env:GITHUB_SERVER_URL/$repository/releases/tag/$tag) has been created."
