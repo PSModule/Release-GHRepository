@@ -2,6 +2,7 @@
 
 BeforeAll {
     Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath '.github', 'scripts', 'ReleaseFixture.psm1')
+    . (Join-Path -Path $PSScriptRoot -ChildPath 'Get-TestSeedTree.ps1')
 
     $script:candidate = 'a' * 40
     $script:headSha = 'b' * 40
@@ -73,6 +74,7 @@ BeforeAll {
 Describe 'Resolve-ReleaseFixtureCandidate' {
     BeforeEach {
         $script:producerRepo = @{ id = 100; full_name = 'PSModule/Release-GHRepository' }
+        $script:dispatchSha = 'e' * 40
         $script:pull = @{
             number = 109
             state  = 'open'
@@ -90,9 +92,11 @@ outputs:
 '@
         $script:candidateMetadataPath = "$script:producer/contents/action.yml?ref=$script:candidate"
         $script:mainMetadataPath = "$script:producer/contents/action.yml?ref=$script:mainSha"
+        $script:dispatchMetadataPath = "$script:producer/contents/action.yml?ref=$script:dispatchSha"
         $script:metadata = @{
             $script:candidateMetadataPath = $action
             $script:mainMetadataPath      = $action
+            $script:dispatchMetadataPath  = $action
         }
 
         Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
@@ -117,22 +121,47 @@ outputs:
     }
 
     It 'uses the exact producer pull request head' {
-        Resolve-ReleaseFixtureCandidate -PullRequest '109' | Should -BeExactly $script:candidate
+        Resolve-ReleaseFixtureCandidate -PullRequest '109' -DispatchSha $script:dispatchSha | Should -BeExactly $script:candidate
         Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
             $Path -ceq $script:candidateMetadataPath
         }
     }
 
-    It 'reads the current main SHA when no pull request is supplied' {
-        Resolve-ReleaseFixtureCandidate | Should -BeExactly $script:mainSha
+    It 'checks the contract at the expected pull request head' {
+        Resolve-ReleaseFixtureCandidate -PullRequest '109' -ExpectedHead $script:candidate | Should -BeExactly $script:candidate
         Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
-            $Path -ceq $script:mainMetadataPath
+            $Path -ceq $script:candidateMetadataPath
         }
     }
 
-    It 'requires a compatible candidate_pr if main does not support the fixture contract' {
-        $script:metadata[$script:mainMetadataPath] = 'inputs: {WhatIf: {description: Preview}}'
-        { Resolve-ReleaseFixtureCandidate } | Should -Throw '*candidate_pr*'
+    It 'rejects a stale request instead of selecting the new pull request head' {
+        { Resolve-ReleaseFixtureCandidate -PullRequest '109' -ExpectedHead $script:headSha } | Should -Throw '*expected head*'
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Path -ceq $script:candidateMetadataPath
+        }
+    }
+
+    It 'uses the dispatched commit when main advances before the job starts' {
+        Resolve-ReleaseFixtureCandidate -DispatchSha $script:dispatchSha | Should -BeExactly $script:dispatchSha
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 1 -Exactly -ParameterFilter {
+            $Path -ceq $script:dispatchMetadataPath
+        }
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Path -ceq "$script:producer/git/ref/heads/main"
+        }
+    }
+
+    It 'rejects an invalid dispatch SHA (<Name>) before making a request' -ForEach @(
+        @{ Name = 'missing'; Sha = '' }
+        @{ Name = 'branch name'; Sha = 'refs/heads/main' }
+    ) {
+        { Resolve-ReleaseFixtureCandidate -DispatchSha $Sha } | Should -Throw '*exact dispatch commit SHA*'
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly
+    }
+
+    It 'requires a compatible candidate_pr if the dispatch commit does not support the fixture contract' {
+        $script:metadata[$script:dispatchMetadataPath] = 'inputs: {WhatIf: {description: Preview}}'
+        { Resolve-ReleaseFixtureCandidate -DispatchSha $script:dispatchSha } | Should -Throw '*candidate_pr*'
     }
 
     It 'rejects a producer pull request that does not declare the required version output' {
@@ -296,6 +325,40 @@ Describe 'Find-ReleaseFixtureReport' {
     }
 }
 
+Describe 'Assert-ReleaseFixtureSeed' {
+    BeforeEach {
+        $script:fixtureTree = Get-TestSeedTree
+        Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture { $script:fixtureTree }
+    }
+
+    It 'covers the hidden workflow files with the blob SHAs that the fixture API returned' {
+        # Recorded from the git tree of fixture main d1a37576. This does not use the module or the test helper.
+        $known = @{
+            '.github/workflows/Legacy-Baseline.yml'     = '12eeefd061b223e47fc20a88e473cc5fadd2df99'
+            '.github/workflows/Legacy-Release-Test.yml' = 'cc3390f7937fd5d3de4a31c010811e3331179073'
+            '.github/workflows/Release-Test.yml'        = '3d598ba59a8ef49f7224cfd70339310a2301b286'
+        }
+        $seed = InModuleScope ReleaseFixture { Get-ReleaseFixtureSeed }
+        $seed.Count | Should -Be 14
+        foreach ($path in $known.Keys) {
+            $seed[$path] | Should -BeExactly $known[$path]
+        }
+        { Assert-ReleaseFixtureSeed -Main $script:mainSha } | Should -Not -Throw
+    }
+
+    It 'rejects a fixture file that only differs in letter case' {
+        $entry = $script:fixtureTree.tree | Where-Object path -CEQ 'tests/FixtureContract.json'
+        $entry.path = 'tests/fixturecontract.json'
+        $message = '*missing: tests/FixtureContract.json*unexpected: tests/fixturecontract.json*'
+        { Assert-ReleaseFixtureSeed -Main $script:mainSha } | Should -Throw $message
+    }
+
+    It 'rejects a fixture file with another mode' {
+        $script:fixtureTree.tree[0].mode = '120000'
+        { Assert-ReleaseFixtureSeed -Main $script:mainSha } | Should -Throw '*drifted*'
+    }
+}
+
 Describe 'Start-ReleaseFixtureCase' {
     BeforeEach {
         $script:active = @()
@@ -303,11 +366,13 @@ Describe 'Start-ReleaseFixtureCase' {
         $script:prBody = $null
         $script:caseWrite = $null
         $script:contractAtMain = $false
+        $script:fixtureTree = Get-TestSeedTree
 
         Mock Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture {
             $effectiveMethod = $Method ?? 'GET'
             switch ("$effectiveMethod $Path") {
                 "GET $script:fixture" { $script:fixtureRepo + @{ default_branch = 'main' } }
+                "GET $script:fixture/git/trees/${script:mainSha}?recursive=1" { $script:fixtureTree }
                 "GET $script:fixture/pulls?state=open" { $script:active }
                 "GET $script:fixture/git/ref/heads/main" { @{ object = @{ type = 'commit'; sha = $script:mainSha } } }
                 "GET $script:fixture/contents/tests/FixtureContract.json?ref=$script:mainSha" {
@@ -353,9 +418,48 @@ Describe 'Start-ReleaseFixtureCase' {
         }
     }
 
+    It 'refuses to write when the trusted fixture files drifted from the seed' {
+        $script:fixtureTree.tree[0].sha = 'e' * 40
+        { Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2' } |
+            Should -Throw '*drifted*'
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Method -in 'POST', 'PUT'
+        }
+    }
+
+    It 'refuses to write when a trusted fixture file is missing' {
+        $script:fixtureTree.tree = @($script:fixtureTree.tree | Select-Object -Skip 1)
+        { Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2' } |
+            Should -Throw '*missing*'
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Method -in 'POST', 'PUT'
+        }
+    }
+
+    It 'refuses to write when the fixture contains an unseeded file at <Path>' -ForEach @(
+        @{ Path = 'tests/Extra.ps1'; Mode = '100644' }
+        @{ Path = '.github/auto-release.yml'; Mode = '100644' }
+        @{ Path = 'tests/cases/Extra.Tests.ps1'; Mode = '100644' }
+        @{ Path = 'tests/cases/122-1.json'; Mode = '120000' }
+    ) {
+        $script:fixtureTree.tree += @{ type = 'blob'; mode = $Mode; path = $Path; sha = 'e' * 40 }
+        { Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2' } |
+            Should -Throw '*unexpected*'
+        Should -Invoke -CommandName Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter {
+            $Method -in 'POST', 'PUT'
+        }
+    }
+
+    It 'allows synthetic JSON cases and known repository metadata outside the seed' {
+        $script:fixtureTree.tree += @{ type = 'blob'; mode = '100644'; path = 'tests/cases/122-1.json'; sha = 'e' * 40 }
+        $script:fixtureTree.tree += @{ type = 'blob'; mode = '100644'; path = 'README.md'; sha = 'e' * 40 }
+        (Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2').number | Should -Be 40
+    }
+
     It 'uses initial with no published stable release and adds only the candidate case' {
         $result = Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2'
         $script:prBody -split "`n" | Should -Contain "<!-- release-range: initial...$script:mainSha -->"
+        $result.nextPatchTag | Should -BeExactly 'v0.0.1'
         $script:caseWrite.branch | Should -BeExactly 'release-fixture/123-2'
         $script:caseWrite.ContainsKey('sha') | Should -BeFalse
         $caseData = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($script:caseWrite.content)) |
@@ -375,8 +479,9 @@ Describe 'Start-ReleaseFixtureCase' {
             @{ tag_name = 'v2.0.0'; draft = $false; prerelease = $true },
             @{ tag_name = 'v4'; draft = $false; prerelease = $false }
         )
-        $null = Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2'
+        $result = Start-ReleaseFixtureCase -Scenario 'staged' -Candidate $script:candidate -CaseId '123-2'
         $script:prBody -split "`n" | Should -Contain "<!-- release-range: $script:squashSha...$script:mainSha -->"
+        $result.nextPatchTag | Should -BeExactly 'v1.10.1'
     }
 
     It 'refuses <Name> until main itself is the published stable source' -ForEach @(

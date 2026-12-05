@@ -1,11 +1,12 @@
 name: Fixture Test
 
-on:
+# The trusted workflow reads only GitHub PR metadata. It does not check out the candidate or use request artifacts.
+on: # zizmor: ignore[dangerous-triggers]
   workflow_dispatch:
     # checkov:skip=CKV_GHA_7:Validated inputs select a fixture case. This workflow does not build or publish a producer artifact.
     inputs:
       scenario:
-        description: Scenario for a new fixture pull request (ignored for verification)
+        description: Scenario to run (ignored for verification)
         type: choice
         default: preview
         options:
@@ -17,32 +18,40 @@ on:
           - skip
           - ci-failure
       candidate_pr:
-        description: Open producer pull request number. Omit only if producer main supports the fixture contract.
+        description: Open producer pull request number. Omit to test the dispatch commit if it supports the fixture contract.
         type: string
       fixture_pr:
-        description: Merged fixture pull request number (verifies the push instead of starting a case)
+        description: Merged fixture pull request number (recovery only; verifies the push instead of running a case)
         type: string
+  workflow_run:
+    workflows: [Fixture Candidate Request]
+    types: [completed]
 
 permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  queue: max
 
 defaults:
   run:
     shell: pwsh
 
 jobs:
-  Start:
-    name: Open and verify a fixture pull request
+  Run:
+    name: Run a scenario and verify its reports
     if: >-
-      github.event_name == 'workflow_dispatch' &&
       github.repository == 'PSModule/Release-GHRepository' &&
       github.ref == 'refs/heads/main' &&
-      inputs.fixture_pr == ''
+      ((github.event_name == 'workflow_dispatch' && inputs.fixture_pr == '') ||
+      (github.event_name == 'workflow_run' &&
+      vars.RELEASE_FIXTURE_PR_TESTS == 'true' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id))
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Up to ten minutes each for the open report, the fixture checks, and the push report.
+    timeout-minutes: 40
     permissions:
       contents: read
       pull-requests: read
@@ -77,12 +86,12 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Start the case and verify the pull request report
+      - name: Run the case, merge it with the fixture token, and verify both reports
         env:
           GH_TOKEN: ${{ steps.fixture-token.outputs.token }}
           CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
           SCENARIO: ${{ inputs.scenario }}
-        run: ./.github/scripts/Invoke-ReleaseFixture.ps1 -Mode Start -Scenario $env:SCENARIO -Candidate $env:CANDIDATE_SHA
+        run: ./.github/scripts/Invoke-ReleaseFixture.ps1 -Mode Run -Scenario $env:SCENARIO -Candidate $env:CANDIDATE_SHA
 
   Verify:
     name: Verify the fixture push report

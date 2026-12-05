@@ -1,0 +1,121 @@
+name: Legacy baseline
+
+on:
+  pull_request:
+    branches: [main, 'integration/**']
+    paths:
+      - '.github/workflows/Legacy-Baseline.yml'
+      - '.github/workflows/Legacy-Release-Test.yml'
+      - 'tests-baseline/**'
+      - 'tests/LegacyCase.psm1'
+      - 'tests/LegacyCase.Tests.ps1'
+      - 'tests/Invoke-LegacyFixture.ps1'
+      - 'tests/ReleaseInventory.psm1'
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LEGACY_ACTION_SHA: 750abed0ecab02394554b610dc3aa191e75e3248  # PSModule/Release-GHRepository v2.0.3
+
+jobs:
+  Simulated:
+    name: Run the pinned v2.0.3 logic against doubles
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the fixture
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Check out the pinned legacy action
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          repository: PSModule/Release-GHRepository
+          ref: ${{ env.LEGACY_ACTION_SHA }}
+          path: .release-action
+          persist-credentials: false
+
+      - name: Install the modules the action uses
+        shell: pwsh
+        run: |
+          Install-PSResource -Name GitHub, PSSemVer, powershell-yaml -Repository PSGallery -TrustRepository
+          Get-Module GitHub, PSSemVer, powershell-yaml -ListAvailable | Format-Table Name, Version
+
+      - name: Test the baseline scenarios
+        uses: PSModule/Invoke-Pester@4ff33199141fdf22568990b6107fe3148ae93a1c  # v5.1.0
+        env:
+          LEGACY_ACTION_PATH: ${{ github.workspace }}/.release-action
+        with:
+          Path: tests-baseline
+          Version: 6.1.0
+
+      - name: Test the legacy lane guard and verdict
+        shell: pwsh
+        run: |
+          Install-PSResource -Name Pester -Version 6.1.0 -Repository PSGallery -TrustRepository
+          Import-Module Pester -RequiredVersion 6.1.0
+          $result = Invoke-Pester -Path tests/LegacyCase.Tests.ps1 -Output Detailed -PassThru
+          if ($result.FailedCount -gt 0 -or $result.TotalCount -eq 0) { throw 'The lane tests failed.' }
+
+  WhatIf:
+    name: Run the real composite in WhatIf mode with a read-only token
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the fixture
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Check out the pinned legacy action
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          repository: PSModule/Release-GHRepository
+          ref: ${{ env.LEGACY_ACTION_SHA }}
+          path: .release-action
+          persist-credentials: false
+
+      - name: Record the release and tag inventory
+        id: before
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $releases = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[] | "\(.id) \(.tag_name)"'
+          if ($LASTEXITCODE -ne 0) { throw 'The release read failed.' }
+          $tags = gh api --paginate "repos/$env:GITHUB_REPOSITORY/tags" --jq '.[] | "\(.name) \(.commit.sha)"'
+          if ($LASTEXITCODE -ne 0) { throw 'The tag read failed.' }
+          $state = @($releases) + @($tags) -join ';'
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "state=$state"
+
+      - name: Preview with the legacy inputs
+        uses: ./.release-action
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          AutoPatching: 'false'
+          AutoCleanup: 'false'
+          CreateMajorTag: 'false'
+          CreateMinorTag: 'false'
+          PatchLabels: release:patch
+          WhatIf: 'true'
+
+      - name: Confirm the preview wrote nothing
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ steps.before.outputs.state }}
+        run: |
+          $releases = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[] | "\(.id) \(.tag_name)"'
+          if ($LASTEXITCODE -ne 0) { throw 'The release read failed.' }
+          $tags = gh api --paginate "repos/$env:GITHUB_REPOSITORY/tags" --jq '.[] | "\(.name) \(.commit.sha)"'
+          if ($LASTEXITCODE -ne 0) { throw 'The tag read failed.' }
+          $state = @($releases) + @($tags) -join ';'
+          if ($state -cne $env:BEFORE) { throw 'The WhatIf preview changed the release or tag inventory.' }
