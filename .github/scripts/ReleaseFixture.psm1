@@ -1,0 +1,1716 @@
+#Requires -Version 7.4
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$producerRepo = 'PSModule/Release-GHRepository'
+$fixtureRepo = 'PSModule/Release-GHRepository-Test'
+$producerApi = "/repos/$producerRepo"
+$fixtureApi = "/repos/$fixtureRepo"
+$fixtureId = 1477027955
+$fixtureUrl = "https://github.com/$fixtureRepo"
+$legacyBaseline = '750abed0ecab02394554b610dc3aa191e75e3248'
+$legacyWorkflowPath = '.github/workflows/Legacy-Release-Test.yml'
+# The producer repository owns the trusted fixture files. Fixture main must match this seed before the driver writes a case.
+$seedRoot = Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath '..', 'fixtures', 'release-fixture', 'seed'
+$casePathPattern = '\Atests/cases/[1-9][0-9]*-[1-9][0-9]*\.json\z'
+$fixtureMetadata = @(
+    '.claude/CLAUDE.md'
+    '.gitattributes'
+    '.github/CODEOWNERS'
+    '.github/CONTRIBUTING.md'
+    '.github/copilot-instructions.md'
+    '.github/dependabot.yml'
+    '.gitignore'
+    'AGENTS.md'
+    'LICENSE'
+    'README.md'
+)
+$shaPattern = '\A[0-9a-f]{40}\z'
+# The fixture's pull request workflows run as GitHub Actions. Each check name below must succeed once per pull request event.
+$actionsAppId = 15368
+$requiredChecks = 'Select the case and record the inventory', 'Test the exact commit'
+$failedConclusions = 'failure', 'cancelled', 'timed_out', 'action_required', 'stale', 'startup_failure'
+# Only this fixture workflow runs on a pull request. Its suites are the only suites that count as pre-merge evidence.
+$prWorkflowFile = 'Release-Test.yml'
+$prWorkflowPath = ".github/workflows/$prWorkflowFile"
+# The unauthenticated REST limit is 60 requests per hour for each IP. One process may use at most this many of them.
+$anonymousLimit = 50
+$script:anonymousRequests = 0
+$versionCore = 'v(?<major>0|[1-9][0-9]*)\.(?<minor>0|[1-9][0-9]*)\.(?<patch>0|[1-9][0-9]*)'
+$patchReleaseScenarios = 'staged', 'one-step', 'configured-default'
+$scenarioLabels = @{
+    preview              = 'release:patch'
+    staged               = 'release:patch'
+    'one-step'           = 'release:patch'
+    'configured-default' = ''
+    'missing-decision'   = ''
+    skip                 = 'release:skip'
+    'ci-failure'         = 'release:patch'
+}
+
+function Get-ReleaseFixtureLane {
+    <#
+        .SYNOPSIS
+        Describe a case lane. Both lanes use the one fixture repository. The legacy lane runs the published action in Legacy-Release-Test.yml.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Name = 'Candidate'
+    )
+
+    @{
+        Name          = $Name
+        Repository    = $fixtureRepo
+        Id            = $fixtureId
+        Api           = $fixtureApi
+        Url           = $fixtureUrl
+        TokenVariable = 'GH_TOKEN'
+    }
+}
+
+function Invoke-ReleaseFixtureRequest {
+    <#
+        .SYNOPSIS
+        Send a REST request to GitHub.com using only the supplied step token.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Path,
+
+        [Parameter()]
+        [string] $TokenVariable = 'GH_TOKEN',
+
+        [Parameter()]
+        [ValidateSet('GET', 'POST', 'PUT', 'PATCH')]
+        [string] $Method = 'GET',
+
+        [Parameter()]
+        [hashtable] $Body,
+
+        [Parameter()]
+        [switch] $Paged,
+
+        # Send no credentials. Only GET for one public fixture commit's check runs and its Release-Test.yml runs is allowed.
+        [Parameter()]
+        [switch] $Anonymous
+    )
+
+    $headers = @{
+        Accept                 = 'application/vnd.github+json'
+        'X-GitHub-Api-Version' = '2026-03-10'
+    }
+    if ($Anonymous) {
+        $api = [regex]::Escape($fixtureApi)
+        $workflowFile = [regex]::Escape($prWorkflowFile)
+        $checkRuns = "$api/commits/[0-9a-f]{40}/check-runs\?per_page=100"
+        $workflowRuns = "$api/actions/workflows/$workflowFile/runs\?event=pull_request&head_sha=[0-9a-f]{40}&per_page=100"
+        if ($Method -cne 'GET' -or $null -ne $Body -or $Path -cnotmatch "\A(?:$checkRuns|$workflowRuns)\z") {
+            throw "An anonymous request may only read the check runs and $prWorkflowFile runs of one fixture commit: $Method $Path"
+        }
+        if ($script:anonymousRequests -ge $anonymousLimit) {
+            throw "This job used its budget of $anonymousLimit unauthenticated requests. Run it again later."
+        }
+        $script:anonymousRequests++
+    } else {
+        $value = [Environment]::GetEnvironmentVariable($TokenVariable)
+        if ([string]::IsNullOrWhiteSpace($value)) {
+            throw "$TokenVariable must be set for this step."
+        }
+        $headers.Authorization = "Bearer $value"
+    }
+
+    $request = @{
+        Method                   = $Method
+        Headers                  = $headers
+        MaximumRedirection       = 0
+        ConnectionTimeoutSeconds = 20
+        OperationTimeoutSeconds  = 20
+        SkipHttpErrorCheck       = $true
+    }
+    if ($null -ne $Body) {
+        $request.ContentType = 'application/json'
+        $request.Body = ConvertTo-Json -InputObject $Body -Depth 10 -Compress
+    }
+
+    $page = 1
+    $uri = "https://api.github.com$Path"
+    $separator = '?'
+    if ($Path.Contains('?')) {
+        $separator = '&'
+    }
+    do {
+        $request.Uri = $uri
+        if ($Paged) {
+            $request.Uri += "${separator}per_page=100&page=$page"
+        }
+        $response = Invoke-WebRequest @request
+        if ([int] $response.StatusCode -notin 200, 201) {
+            throw "GitHub API $Method $Path returned HTTP $($response.StatusCode)."
+        }
+
+        $data = ConvertFrom-Json -InputObject $response.Content -AsHashtable -NoEnumerate
+        if ($Paged -and $data -isnot [array]) {
+            throw "GitHub API $Method $Path did not return a list."
+        }
+        $data
+        $page++
+    } while ($Paged -and $data.Count -eq 100)
+}
+
+function Get-ReleaseFixtureMain {
+    <#
+        .SYNOPSIS
+        Read the exact commit at a repository's main ref.
+    #>
+    [OutputType([string])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $RepositoryApi,
+
+        [Parameter()]
+        [string] $TokenVariable = 'GH_TOKEN'
+    )
+
+    $ref = Invoke-ReleaseFixtureRequest -Path "$RepositoryApi/git/ref/heads/main" -TokenVariable $TokenVariable
+    if ($ref['object']['type'] -cne 'commit' -or $ref['object']['sha'] -cnotmatch $shaPattern) {
+        throw "No valid main commit was returned for $RepositoryApi."
+    }
+    $ref['object']['sha']
+}
+
+function Resolve-ReleaseFixtureCandidate {
+    <#
+        .SYNOPSIS
+        Resolve a producer commit that declares the fixture action contract.
+    #>
+    [OutputType([string])]
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [AllowEmptyString()]
+        [ValidatePattern('\A(?:[1-9][0-9]*)?\z')]
+        [string] $PullRequest = '',
+
+        # The producer commit from the dispatch event, used only when no pull request is selected.
+        [Parameter()]
+        [string] $DispatchSha,
+
+        # Refuse to select a newer head for a queued pull request test.
+        [Parameter()]
+        [string] $ExpectedHead
+    )
+
+    if ($PSBoundParameters.ContainsKey('ExpectedHead') -and ($PullRequest -ceq '' -or $ExpectedHead -cnotmatch $shaPattern)) {
+        throw 'An expected head requires a producer pull request number and a full lowercase SHA.'
+    }
+
+    if ($PullRequest -ceq '') {
+        if ($DispatchSha -cnotmatch $shaPattern) {
+            throw 'Supply the exact dispatch commit SHA (40 lowercase hexadecimal characters) when no producer pull request is selected.'
+        }
+        $candidate = $DispatchSha
+    } else {
+        $pull = Invoke-ReleaseFixtureRequest -Path "$producerApi/pulls/$PullRequest"
+        if ($pull.number -ne $PullRequest -or $pull.state -cne 'open' -or $pull.base.ref -cne 'main' -or
+            $null -eq $pull.base.repo -or $null -eq $pull.head.repo -or
+            $pull.base.repo.full_name -cne $producerRepo -or $pull.head.repo.full_name -cne $producerRepo -or
+            $null -eq $pull.base.repo.id -or $pull.base.repo.id -ne $pull.head.repo.id) {
+            throw "Producer pull request #$PullRequest must be an open same-repository pull request to main."
+        }
+        if ($pull.head.sha -cnotmatch $shaPattern) {
+            throw "Producer pull request #$PullRequest did not return a valid head SHA."
+        }
+        if ($ExpectedHead -and $pull.head.sha -cne $ExpectedHead) {
+            throw "Producer pull request #$PullRequest has head $($pull.head.sha), not the expected head $ExpectedHead."
+        }
+        $candidate = $pull.head.sha
+    }
+
+    Assert-ReleaseFixtureCandidateContract -Candidate $candidate
+    $candidate
+}
+
+function Assert-ReleaseFixtureCandidateContract {
+    <#
+        .SYNOPSIS
+        Check the declared inputs and outputs without running candidate code.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Candidate
+    )
+
+    $hint = 'Supply candidate_pr for an open producer pull request that supports the fixture contract.'
+    $file = Invoke-ReleaseFixtureRequest -Path "$producerApi/contents/action.yml?ref=$Candidate"
+    if ($file.type -cne 'file' -or $file.encoding -cne 'base64') {
+        throw "Expected a base64-encoded action.yml at $Candidate. $hint"
+    }
+
+    $yaml = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($file.content))
+    $PSNativeCommandUseErrorActionPreference = $false
+    $json = $yaml | yq eval-all --input-format yaml --output-format json --no-colors '[.]' - 2>$null
+    $invalidYaml = "Expected one YAML mapping in action.yml at $Candidate. $hint"
+    if ($LASTEXITCODE -ne 0) {
+        throw $invalidYaml
+    }
+    $documents = ConvertFrom-Json -InputObject ($json -join "`n") -AsHashtable -NoEnumerate
+    if ($documents -isnot [array] -or $documents.Count -ne 1 -or $documents[0] -isnot [System.Collections.IDictionary]) {
+        throw $invalidYaml
+    }
+
+    $required = [ordered] @{
+        inputs  = 'Mode', 'DefaultBump', 'ReleasePlan', 'WhatIf'
+        outputs = 'Decision', 'BumpSource', 'ReleaseVersion', 'ReleasePlan'
+    }
+    $missing = foreach ($section in $required.Keys) {
+        $entries = $documents[0][$section]
+        foreach ($name in $required[$section]) {
+            if ($entries -isnot [System.Collections.IDictionary] -or $name -cnotin $entries.Keys -or
+                $entries[$name] -isnot [System.Collections.IDictionary]) {
+                "$section.$name"
+            }
+        }
+    }
+    if ($missing) {
+        throw "The action.yml at $Candidate does not declare the required fixture inputs and outputs: $($missing -join ', '). $hint"
+    }
+}
+
+function Get-ReleaseFixtureJson {
+    <#
+        .SYNOPSIS
+        Read a JSON object from an immutable fixture commit.
+    #>
+    [OutputType([System.Collections.IDictionary])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Path,
+
+        [Parameter(Mandatory)]
+        [string] $Commit,
+
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate'
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    $file = Invoke-ReleaseFixtureRequest -Path "$($laneInfo.Api)/contents/${Path}?ref=$Commit" -TokenVariable $laneInfo.TokenVariable
+    if ($file.type -cne 'file' -or $file.encoding -cne 'base64') {
+        throw "$Path at $Commit must be a base64-encoded file."
+    }
+    $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($file.content))
+    $document = ConvertFrom-Json -InputObject $json -AsHashtable -NoEnumerate
+    if ($document -isnot [System.Collections.IDictionary]) {
+        throw "$Path at $Commit must contain a JSON object."
+    }
+    $document
+}
+
+function Resolve-ReleaseFixtureTagCommit {
+    <#
+        .SYNOPSIS
+        Peel a fixture tag to the commit it points to.
+    #>
+    [OutputType([string])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Tag,
+
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate'
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    $token = $laneInfo.TokenVariable
+    $api = $laneInfo.Api
+    $ref = Invoke-ReleaseFixtureRequest -Path "$api/git/ref/tags/$Tag" -TokenVariable $token
+    $target = $ref.object
+    for ($depth = 0; $depth -lt 16 -and $target.type -ceq 'tag' -and $target.sha -cmatch $shaPattern; $depth++) {
+        $annotated = Invoke-ReleaseFixtureRequest -Path "$api/git/tags/$($target.sha)" -TokenVariable $token
+        $target = $annotated.object
+    }
+    if ($target.type -cne 'commit' -or $target.sha -cnotmatch $shaPattern) {
+        throw "Stable fixture tag $Tag did not resolve to a commit."
+    }
+    $commit = Invoke-ReleaseFixtureRequest -Path "$api/git/commits/$($target.sha)" -TokenVariable $token
+    if ($commit.sha -cne $target.sha) {
+        throw "GitHub did not return the commit at stable fixture tag $Tag."
+    }
+    $commit.sha
+}
+
+function Get-ReleaseFixtureBaseline {
+    <#
+        .SYNOPSIS
+        Find the greatest stable fixture release source and calculate the next patch tag.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate'
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    $stablePattern = "\A$versionCore\z"
+    $versions = foreach ($release in (Invoke-ReleaseFixtureRequest -Path "$($laneInfo.Api)/releases" -Paged -TokenVariable $laneInfo.TokenVariable)) {
+        if ($release.draft -ceq $false -and $release.prerelease -ceq $false -and $release.tag_name -cmatch $stablePattern) {
+            [pscustomobject] @{
+                Tag   = $release.tag_name
+                Major = [bigint] $Matches.major
+                Minor = [bigint] $Matches.minor
+                Patch = [bigint] $Matches.patch
+            }
+        }
+    }
+    $latest = $versions | Sort-Object -Property Major, Minor, Patch -Descending -Top 1
+    if ($null -eq $latest) {
+        return @{ source = 'initial'; nextPatchTag = 'v0.0.1' }
+    }
+    @{
+        source       = Resolve-ReleaseFixtureTagCommit -Tag $latest.Tag -Lane $Lane
+        nextPatchTag = "v$($latest.Major).$($latest.Minor).$($latest.Patch + 1)"
+    }
+}
+
+function Test-ReleaseFixturePullRequest {
+    <#
+        .SYNOPSIS
+        Check that Shelly opened a same-repository fixture pull request to main.
+    #>
+    [OutputType([bool])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $PullRequest,
+
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate'
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    $base = $PullRequest.base
+    $head = $PullRequest.head
+    $author = $PullRequest.user
+    $null -ne $base.repo -and $null -ne $head.repo -and $null -ne $author -and $base.ref -ceq 'main' -and
+    $base.repo.id -eq $laneInfo.Id -and $base.repo.full_name -ceq $laneInfo.Repository -and
+    $head.repo.id -eq $laneInfo.Id -and $head.repo.full_name -ceq $laneInfo.Repository -and
+    $author.id -eq 314722336 -and $author.login -ceq 'psmodule-s-shelly[bot]' -and $author.type -ceq 'Bot'
+}
+
+function Assert-ReleaseFixtureRepository {
+    <#
+        .SYNOPSIS
+        Check the exact name, ID, and default branch of a fixture repository.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate'
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    $repository = Invoke-ReleaseFixtureRequest -Path $laneInfo.Api -TokenVariable $laneInfo.TokenVariable
+    if ($repository.id -ne $laneInfo.Id -or $repository.full_name -cne $laneInfo.Repository -or $repository.default_branch -cne 'main') {
+        throw "The $($laneInfo.Name) fixture repository identity or default branch does not match the driver."
+    }
+}
+
+function Assert-ReleaseFixtureEmptyInventory {
+    <#
+        .SYNOPSIS
+        Check that a fixture repository has no releases and no tags.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate'
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    $releases = @(Invoke-ReleaseFixtureRequest -Path "$($laneInfo.Api)/releases" -Paged -TokenVariable $laneInfo.TokenVariable)
+    $tags = @(Invoke-ReleaseFixtureRequest -Path "$($laneInfo.Api)/git/matching-refs/tags" -Paged -TokenVariable $laneInfo.TokenVariable)
+    if ($releases.Count -ne 0 -or $tags.Count -ne 0) {
+        throw "The $($laneInfo.Name) fixture repository must have no releases and no tags."
+    }
+}
+
+function Assert-ReleaseFixtureStableRelease {
+    <#
+        .SYNOPSIS
+        Check that the inventory is exactly the reported tag plus any other expected tags, and that the reported tag points to the exact squash.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Tag,
+
+        [Parameter(Mandatory)]
+        [string] $Source,
+
+        # Other tags that must exist, such as the earlier release.
+        [Parameter()]
+        [string[]] $AlsoTag = @(),
+
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate',
+
+        # Return a tag target that differs from the squash so the comparison can show it.
+        [Parameter()]
+        [switch] $AllowTargetMismatch
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    if ($Tag -cnotmatch "\A$versionCore\z" -or $Source -cnotmatch $shaPattern) {
+        throw "The $($laneInfo.Name) release evidence needs a stable tag and a squash SHA."
+    }
+    $releases = @(Invoke-ReleaseFixtureRequest -Path "$($laneInfo.Api)/releases" -Paged -TokenVariable $laneInfo.TokenVariable)
+    $tags = @(Invoke-ReleaseFixtureRequest -Path "$($laneInfo.Api)/git/matching-refs/tags" -Paged -TokenVariable $laneInfo.TokenVariable)
+    $expected = @($AlsoTag + $Tag | Sort-Object -Unique)
+    $drafts = @($releases | Where-Object { $_.draft -cne $false -or $_.prerelease -cne $false })
+    if ($drafts.Count -ne 0 -or $releases.Count -ne $expected.Count -or $tags.Count -ne $expected.Count -or
+        (@($releases.tag_name | Sort-Object) -join ' ') -cne ($expected -join ' ') -or
+        (@($tags.ref | Sort-Object) -join ' ') -cne (($expected | ForEach-Object { "refs/tags/$_" }) -join ' ')) {
+        throw "The fixture repository must have only the stable release and tag inventory: $($expected -join ', ')."
+    }
+    $target = Resolve-ReleaseFixtureTagCommit -Tag $Tag -Lane $Lane
+    if ($target -cne $Source -and -not $AllowTargetMismatch) {
+        throw "The $($laneInfo.Name) tag $Tag points to $target, not the squash commit $Source."
+    }
+    @{ tag = $Tag; target = $target }
+}
+
+function Get-ReleaseFixtureSeed {
+    <#
+        .SYNOPSIS
+        Read the versioned seed of the trusted fixture files. Return each path with its git blob SHA.
+    #>
+    [OutputType([System.Collections.Generic.Dictionary[string, string]])]
+    [CmdletBinding()]
+    param()
+
+    if (-not (Test-Path -LiteralPath $seedRoot -PathType Container)) {
+        throw "The fixture seed directory is missing: $seedRoot"
+    }
+    $seed = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($file in Get-ChildItem -LiteralPath $seedRoot -Recurse -File -Force) {
+        $bytes = [IO.File]::ReadAllBytes($file.FullName)
+        $prefix = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0")
+        $hash = [Security.Cryptography.SHA1]::HashData([byte[]] ($prefix + $bytes))
+        $seed[[IO.Path]::GetRelativePath($seedRoot, $file.FullName).Replace('\', '/')] = [Convert]::ToHexString($hash).ToLowerInvariant()
+    }
+    if ($seed.Count -eq 0) {
+        throw "The fixture seed has no files: $seedRoot"
+    }
+    $seed
+}
+
+function Assert-ReleaseFixtureSeed {
+    <#
+        .SYNOPSIS
+        Require the fixture tree to match the producer seed, except for known metadata and synthetic JSON cases.
+
+        .EXAMPLE
+        Assert-ReleaseFixtureSeed -Main ('a' * 40)
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[0-9a-f]{40}\z')]
+        [string] $Main,
+
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate'
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    $seed = Get-ReleaseFixtureSeed
+    $tree = Invoke-ReleaseFixtureRequest -Path "$($laneInfo.Api)/git/trees/${Main}?recursive=1" -TokenVariable $laneInfo.TokenVariable
+    if ($tree['truncated'] -ne $false) {
+        throw "The file list of fixture main at $Main is incomplete, so the trusted files cannot be checked."
+    }
+    $actual = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $tree['tree']) {
+        if ($entry['type'] -ceq 'tree') {
+            continue
+        }
+        $path = $entry['path']
+        if (-not $seed.ContainsKey($path) -and $entry['type'] -ceq 'blob' -and $entry['mode'] -ceq '100644' -and
+            ($path -cin $fixtureMetadata -or $path -cmatch $casePathPattern)) {
+            continue
+        }
+        $actual[$path] = $entry
+    }
+    $missing = @($seed.Keys | Where-Object { -not $actual.ContainsKey($_) } | Sort-Object)
+    $unexpected = @($actual.Keys | Where-Object { -not $seed.ContainsKey($_) } | Sort-Object)
+    $drifted = @($seed.Keys | Where-Object {
+            $actual.ContainsKey($_) -and ($actual[$_]['sha'] -cne $seed[$_] -or $actual[$_]['mode'] -cne '100644')
+        } | Sort-Object)
+    if ($missing.Count -or $unexpected.Count -or $drifted.Count) {
+        $problems = @()
+        if ($missing.Count) { $problems += "missing: $($missing -join ', ')" }
+        if ($drifted.Count) { $problems += "drifted: $($drifted -join ', ')" }
+        if ($unexpected.Count) { $problems += "unexpected: $($unexpected -join ', ')" }
+        throw "The trusted files of fixture main at $Main do not match the versioned seed ($($problems -join '; '))."
+    }
+}
+
+function Start-ReleaseFixtureCase {
+    <#
+        .SYNOPSIS
+        Open a fixture pull request with one synthetic case commit.
+
+        .EXAMPLE
+        Start-ReleaseFixtureCase -Scenario staged -Candidate ('a' * 40) -CaseId '123-2'
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Scenario,
+
+        [Parameter(Mandatory)]
+        [string] $Candidate,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*-[1-9][0-9]*\z')]
+        [string] $CaseId,
+
+        # The lane that receives the case.
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate',
+
+        # Fail unless fixture main is exactly this commit.
+        [Parameter()]
+        [string] $ExpectedMain = '',
+
+        # Fail unless the repository has no releases and no tags.
+        [Parameter()]
+        [switch] $RequireEmptyInventory,
+
+        # Fail unless these files exist at fixture main.
+        [Parameter()]
+        [string[]] $RequiredPath = @()
+    )
+
+    if ($Scenario -cnotin $scenarioLabels.Keys -or $Candidate -cnotmatch $shaPattern) {
+        throw 'Supply a defined fixture scenario and a lowercase candidate SHA.'
+    }
+    if ($ExpectedMain -cne '' -and $ExpectedMain -cnotmatch $shaPattern) {
+        throw 'Supply the expected fixture main as a lowercase SHA.'
+    }
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    $token = $laneInfo.TokenVariable
+    $fixtureApi = $laneInfo.Api
+    $fixtureRepo = $laneInfo.Repository
+    $fixtureUrl = $laneInfo.Url
+    Assert-ReleaseFixtureRepository -Lane $Lane
+    foreach ($open in (Invoke-ReleaseFixtureRequest -Path "$fixtureApi/pulls?state=open" -Paged -TokenVariable $token)) {
+        if ($open.head.ref -clike 'release-fixture/*') {
+            if (-not (Test-ReleaseFixturePullRequest -PullRequest $open)) {
+                continue
+            }
+            throw "Fixture pull request #$($open.number) is already open. Finish or close it before starting another case."
+        }
+    }
+
+    $main = Get-ReleaseFixtureMain -RepositoryApi $fixtureApi -TokenVariable $token
+    if ($ExpectedMain -cne '' -and $main -cne $ExpectedMain) {
+        throw "Fixture main at $main must be the expected commit $ExpectedMain."
+    }
+    Assert-ReleaseFixtureSeed -Main $main -Lane $Lane
+    foreach ($requiredFile in $RequiredPath) {
+        $null = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/contents/${requiredFile}?ref=$main" -TokenVariable $token
+    }
+    if ($RequireEmptyInventory) {
+        Assert-ReleaseFixtureEmptyInventory -Lane $Lane
+    }
+    $contract = Get-ReleaseFixtureJson -Path 'tests/FixtureContract.json' -Commit $main -Lane $Lane
+    if ($contract.schema -isnot [long] -or $contract.schema -ne 2 -or
+        $contract.scenarios -isnot [System.Collections.IDictionary] -or $contract.scenarios.Count -ne $scenarioLabels.Count) {
+        throw "The fixture contract at $main must use schema 2 with the supported scenario map."
+    }
+    foreach ($name in $scenarioLabels.Keys) {
+        if ($name -cnotin $contract.scenarios.Keys -or $contract.scenarios[$name] -isnot [string] -or
+            $contract.scenarios[$name] -cne $scenarioLabels[$name]) {
+            throw "The label for scenario '$name' in the fixture contract at $main does not match the driver."
+        }
+    }
+    $label = $contract.scenarios[$Scenario]
+
+    $baseline = Get-ReleaseFixtureBaseline -Lane $Lane
+    $baseSource = $baseline.source
+    if ($Scenario -cin 'configured-default', 'missing-decision' -and $baseSource -cne $main) {
+        throw "Fixture main must match the published stable source before '$Scenario'. Publish an explicit patch case first."
+    }
+    if ($baseSource -cne 'initial' -and $baseSource -cne $main) {
+        $comparison = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/compare/$baseSource...$main" -TokenVariable $token
+        if ($comparison.status -cne 'ahead') {
+            throw "Fixture main at $main does not descend from the published stable source at $baseSource."
+        }
+    }
+    $activity = 'opened'
+    if ($label -cne '') {
+        $encodedLabel = [uri]::EscapeDataString($label)
+        $fixtureLabel = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/labels/$encodedLabel" -TokenVariable $token
+        if ($fixtureLabel.name -cne $label) {
+            throw "Fixture label '$label' is not available."
+        }
+        $activity = 'labeled'
+    }
+    if ((Get-ReleaseFixtureMain -RepositoryApi $fixtureApi -TokenVariable $token) -cne $main) {
+        throw 'Fixture main changed during setup. Start the case again.'
+    }
+
+    $branch = "release-fixture/$CaseId"
+    if (-not $PSCmdlet.ShouldProcess("$fixtureRepo/$branch", 'Create a case branch, a commit, and a pull request')) {
+        return
+    }
+    $null = Invoke-ReleaseFixtureRequest -Method POST -Path "$fixtureApi/git/refs" -TokenVariable $token -Body @{
+        ref = "refs/heads/$branch"
+        sha = $main
+    }
+    $caseJson = ConvertTo-Json -InputObject @{ scenario = $Scenario; candidate = $Candidate } -Compress
+    $created = Invoke-ReleaseFixtureRequest -Method PUT -Path "$fixtureApi/contents/tests/cases/$CaseId.json" -TokenVariable $token -Body @{
+        branch  = $branch
+        message = "Add release fixture case $CaseId"
+        content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$caseJson`n"))
+    }
+    $head = $created.commit.sha
+    if ($head -cnotmatch $shaPattern -or $created.commit.parents.Count -ne 1 -or $created.commit.parents[0].sha -cne $main) {
+        throw "The commit on $branch must have fixture main at $main as its only parent."
+    }
+    if ((Get-ReleaseFixtureMain -RepositoryApi $fixtureApi -TokenVariable $token) -cne $main) {
+        throw "Fixture main changed before opening the pull request. The unmerged case branch is $branch."
+    }
+    $notes = @(
+        "Synthetic fixture case $CaseId tests the '$Scenario' scenario with producer commit $Candidate."
+        'This release also covers any fixture maintenance changes since the last stable release.'
+        ''
+        "<!-- release-range: $baseSource...$main -->"
+    ) -join "`n"
+    $pull = Invoke-ReleaseFixtureRequest -Method POST -Path "$fixtureApi/pulls" -TokenVariable $token -Body @{
+        base  = 'main'
+        head  = $branch
+        title = "Test release fixture: $Scenario ($CaseId)"
+        body  = $notes
+    }
+    if ($pull.number -notmatch '\A[1-9][0-9]*\z') {
+        throw "GitHub did not return a pull request number for $branch."
+    }
+    $url = "$fixtureUrl/pull/$($pull.number)"
+    if (-not (Test-ReleaseFixturePullRequest -PullRequest $pull -Lane $Lane) -or $pull.state -cne 'open' -or
+        $pull.head.ref -cne $branch -or $pull.head.sha -cne $head -or $pull.base.sha -cne $main) {
+        throw "The new fixture pull request does not match the selected base and case head: $url"
+    }
+    @{
+        lane         = $Lane
+        number       = $pull.number
+        url          = $url
+        caseId       = $CaseId
+        candidate    = $Candidate
+        scenario     = $Scenario
+        event        = 'pull_request'
+        activity     = $activity
+        head         = $head
+        label        = $label
+        nextPatchTag = $baseline.nextPatchTag
+    }
+}
+
+function Add-ReleaseFixtureLabel {
+    <#
+        .SYNOPSIS
+        Add the case label after the fixture pull request opens.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Case
+    )
+
+    if ($Case.label -ceq '' -or -not $PSCmdlet.ShouldProcess($Case.url, "Add label '$($Case.label)'")) {
+        return
+    }
+    $laneInfo = Get-ReleaseFixtureLane -Name ($Case['lane'] ?? 'Candidate')
+    $body = @{ labels = @($Case.label) }
+    $labelPath = "$($laneInfo.Api)/issues/$($Case.number)/labels"
+    $labels = @(Invoke-ReleaseFixtureRequest -Method POST -Path $labelPath -TokenVariable $laneInfo.TokenVariable -Body $body)
+    if ($labels.Count -eq 0 -or $Case.label -cnotin $labels.name) {
+        throw "GitHub did not attach label '$($Case.label)' to $($Case.url)."
+    }
+}
+
+function Get-MergedReleaseFixtureCase {
+    <#
+        .SYNOPSIS
+        Recover the case identity and exact squash source from a merged fixture pull request.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*\z')]
+        [string] $PullRequest,
+
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate'
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    $token = $laneInfo.TokenVariable
+    $fixtureApi = $laneInfo.Api
+    $fixtureUrl = $laneInfo.Url
+    $pull = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/pulls/$PullRequest" -TokenVariable $token
+    $url = "$fixtureUrl/pull/$PullRequest"
+    if ($pull.number -ne $PullRequest -or -not (Test-ReleaseFixturePullRequest -PullRequest $pull -Lane $Lane)) {
+        throw "Not a same-repository fixture pull request opened by Shelly: $url"
+    }
+    if ($pull.state -cne 'closed' -or $pull.merged -isnot [bool] -or -not $pull.merged) {
+        throw "The fixture pull request has not been merged: $url"
+    }
+    $caseRef = [regex]::Match($pull.head.ref, '\Arelease-fixture/([1-9][0-9]*-[1-9][0-9]*)\z')
+    if (-not $caseRef.Success -or $pull.commits -ne 1 -or
+        $pull.head.sha -cnotmatch $shaPattern -or $pull.merge_commit_sha -cnotmatch $shaPattern) {
+        throw "The fixture pull request does not have the expected branch and single commit: $url"
+    }
+    $caseId = $caseRef.Groups[1].Value
+    $head = $pull.head.sha
+    $source = $pull.merge_commit_sha
+    $path = "tests/cases/$caseId.json"
+    $commit = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/commits/$source" -TokenVariable $token
+    if ($commit.sha -cne $source -or $commit.parents.Count -ne 1 -or $commit.files.Count -ne 1 -or
+        $commit.files[0].filename -cne $path -or $commit.files[0].status -cne 'added') {
+        throw "Expected a squash commit at $source that only adds $path."
+    }
+
+    $original = Get-ReleaseFixtureJson -Path $path -Commit $head -Lane $Lane
+    $merged = Get-ReleaseFixtureJson -Path $path -Commit $source -Lane $Lane
+    if ($original.Count -ne 2 -or $merged.Count -ne 2 -or
+        $original.candidate -isnot [string] -or $original.candidate -cnotmatch $shaPattern -or
+        $original.scenario -isnot [string] -or $original.scenario -cnotin $scenarioLabels.Keys -or
+        $merged.candidate -isnot [string] -or $merged.candidate -cne $original.candidate -or
+        $merged.scenario -isnot [string] -or $merged.scenario -cne $original.scenario) {
+        throw "The case payload at the merged source does not match the fixture pull request head: $url"
+    }
+    if ($original.scenario -ceq 'missing-decision') {
+        throw "The missing-decision case must be closed without merging: $url"
+    }
+    $result = @{
+        lane      = $Lane
+        number    = $pull.number
+        url       = $url
+        caseId    = $caseId
+        candidate = $original.candidate
+        scenario  = $original.scenario
+        event     = 'push'
+        head      = $head
+        source    = $source
+        parent    = $commit.parents[0].sha
+    }
+    if ($Lane -ceq 'Legacy') {
+        # The legacy workflow reports the closed pull request instead of a push.
+        $result.event = 'pull_request'
+        $result.activity = 'closed'
+    }
+    $result
+}
+
+function Find-ReleaseFixtureReport {
+    <#
+        .SYNOPSIS
+        Select and validate the latest bot report bound to the exact fixture case.
+    #>
+    [OutputType([System.Collections.IDictionary])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Comments,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Case
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name ($Case['lane'] ?? 'Candidate')
+    $reportPattern = '\A<!-- release-fixture-result -->[ \t]*\r?\n\s*```json[ \t]*\r?\n(?<json>[\s\S]+?)\r?\n```[ \t\r\n]*\z'
+    $runPattern = "\A$([regex]::Escape($laneInfo.Url))/actions/runs/[1-9][0-9]*\z"
+    # A push report and the legacy closed-pull-request report bind to the exact squash source and publish the stable tag.
+    $closedPull = $Case.event -ceq 'pull_request' -and $Case['activity'] -ceq 'closed'
+    $bindsSource = $Case.event -ceq 'push' -or $closedPull
+    # The comments endpoint returns comments in ascending ID order.
+    for ($index = $Comments.Count - 1; $index -ge 0; $index--) {
+        $author = $Comments[$index]['user']
+        $body = $Comments[$index]['body']
+        if ($null -eq $author -or $author['id'] -ne 41898282 -or $author['login'] -cne 'github-actions[bot]' -or
+            $author['type'] -cne 'Bot' -or $body -isnot [string] -or $body -cnotmatch $reportPattern) {
+            continue
+        }
+        try {
+            $report = ConvertFrom-Json -InputObject $Matches.json -AsHashtable -NoEnumerate -ErrorAction Stop
+        } catch [System.ArgumentException] {
+            continue
+        }
+        if ($report -isnot [System.Collections.IDictionary] -or $report['schema'] -isnot [long] -or $report['schema'] -ne 2) {
+            continue
+        }
+        $sameCase = $true
+        foreach ($field in 'caseId', 'candidate', 'scenario', 'event', 'head') {
+            if ($report[$field] -isnot [string] -or $report[$field] -cne $Case[$field]) {
+                $sameCase = $false
+                break
+            }
+        }
+        $activity = $report['activity']
+        $source = $report['source']
+        if (-not $sameCase -or
+            ($Case.event -ceq 'pull_request' -and ($activity -isnot [string] -or $activity -cne $Case.activity)) -or
+            ($bindsSource -and ($source -isnot [string] -or $source -cne $Case.source))) {
+            continue
+        }
+
+        $run = $report['run']
+        if ($run -isnot [string] -or $run -cnotmatch $runPattern) {
+            throw "Fixture case $($Case.caseId) returned an invalid run URL."
+        }
+        if ($source -isnot [string] -or $source -cnotmatch $shaPattern -or
+            $report['testedSource'] -isnot [string] -or $report['testedSource'] -cne $source) {
+            throw "Fixture report testedSource must match source. See $run."
+        }
+        if ($report['verified'] -isnot [bool] -or -not $report['verified'] -or $report['oracle'] -isnot [string] -or
+            $report['oracle'] -cne 'success') {
+            throw "Fixture report must be verified and have a successful oracle. See $run."
+        }
+        $tag = $report['tag']
+        $stableWrite = $bindsSource -and $Case.scenario -cin $patchReleaseScenarios
+        if ($stableWrite) {
+            if ($tag -isnot [string] -or $tag -cnotmatch "\A$versionCore\z") {
+                throw "Fixture $($Case.event) report must include the published stable tag. See $run."
+            }
+        } elseif (-not $report.Contains('tag') -or $null -ne $tag) {
+            throw "A non-publishing fixture report must have a null tag. See $run."
+        }
+        $report
+        return
+    }
+}
+
+function Wait-ReleaseFixtureReport {
+    <#
+        .SYNOPSIS
+        Wait up to ten minutes for a case report without querying the Actions run status.
+    #>
+    [OutputType([System.Collections.IDictionary])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Case
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name ($Case['lane'] ?? 'Candidate')
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    $limit = [TimeSpan]::FromMinutes(10)
+    while ($elapsed.Elapsed -lt $limit) {
+        $commentPath = "$($laneInfo.Api)/issues/$($Case.number)/comments"
+        $comments = @(Invoke-ReleaseFixtureRequest -Path $commentPath -Paged -TokenVariable $laneInfo.TokenVariable)
+        if ($elapsed.Elapsed -ge $limit) {
+            break
+        }
+        $report = Find-ReleaseFixtureReport -Comments $comments -Case $Case
+        if ($null -ne $report) {
+            $report
+            return
+        }
+        $delay = [Math]::Min(10000, ($limit - $elapsed.Elapsed).TotalMilliseconds)
+        if ($delay -gt 0) {
+            Start-Sleep -Milliseconds $delay
+        }
+    }
+    throw "No matching $($Case.event) report for fixture case $($Case.caseId) within ten minutes. See $($Case.url)."
+}
+
+function Find-SingleReleaseFixtureReport {
+    <#
+        .SYNOPSIS
+        Read the comments once and require the exact validated report for a case.
+    #>
+    [OutputType([System.Collections.IDictionary])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Case
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name ($Case['lane'] ?? 'Candidate')
+    $comments = @(Invoke-ReleaseFixtureRequest -Path "$($laneInfo.Api)/issues/$($Case.number)/comments" -Paged -TokenVariable $laneInfo.TokenVariable)
+    $report = Find-ReleaseFixtureReport -Comments $comments -Case $Case
+    if ($null -eq $report) {
+        throw "No matching $($Case.event) report exists yet for $($laneInfo.Name) fixture case $($Case.caseId). See $($Case.url)."
+    }
+    $report
+}
+
+function Start-ReleaseFixtureLegacyCase {
+    <#
+        .SYNOPSIS
+        Open the baseline-first legacy pull request when the fixture has no releases and no tags and has the legacy workflow.
+
+        .EXAMPLE
+        Start-ReleaseFixtureLegacyCase -CaseId '123-1'
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*-[1-9][0-9]*\z')]
+        [string] $CaseId
+    )
+
+    Assert-ReleaseFixtureRepository -Lane 'Legacy'
+    $main = Get-ReleaseFixtureMain -RepositoryApi $fixtureApi
+    Start-ReleaseFixtureCase -Scenario 'one-step' -Candidate $legacyBaseline -CaseId $CaseId -Lane 'Legacy' `
+        -ExpectedMain $main -RequireEmptyInventory -RequiredPath $legacyWorkflowPath -Confirm:$false
+}
+
+function Get-ReleaseFixtureLegacyEvidence {
+    <#
+        .SYNOPSIS
+        Validate the merged legacy pull request, its bot report, and its only release and tag.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*\z')]
+        [string] $PullRequest,
+
+        # Later release tags that must also exist, such as the candidate release.
+        [Parameter()]
+        [string[]] $AlsoTag = @(),
+
+        [Parameter()]
+        [switch] $AllowTargetMismatch
+    )
+
+    $case = Get-MergedReleaseFixtureCase -PullRequest $PullRequest -Lane 'Legacy'
+    if ($case.scenario -cne 'one-step' -or $case.candidate -cne $legacyBaseline) {
+        throw "The legacy case must use the one-step scenario with the pinned baseline $legacyBaseline. See $($case.url)."
+    }
+    $report = Find-SingleReleaseFixtureReport -Case $case
+    if ($report.tag -cne 'v0.0.1') {
+        throw "The legacy release on an empty fixture must be v0.0.1, not $($report.tag). See $($report.run)."
+    }
+
+    $headCommit = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/git/commits/$($case.head)"
+    $parents = $headCommit['parents']
+    if ($headCommit['sha'] -cne $case.head -or $parents -isnot [array] -or $parents.Count -ne 1 -or
+        $parents[0]['sha'] -cnotmatch $shaPattern) {
+        throw "The original legacy case head $($case.head) must have exactly one valid parent commit. See $($case.url)."
+    }
+    $originalBase = $parents[0]['sha']
+    if ($case.parent -cne $originalBase) {
+        throw "The legacy squash parent $($case.parent) does not match the original case base $originalBase. See $($case.url)."
+    }
+
+    $release = Assert-ReleaseFixtureStableRelease -Tag $report.tag -Source $case.source -Lane 'Legacy' -AlsoTag $AlsoTag `
+        -AllowTargetMismatch:$AllowTargetMismatch
+    @{ case = $case; report = $report; release = $release }
+}
+
+function Start-ReleaseFixturePairCandidate {
+    <#
+        .SYNOPSIS
+        Open the candidate pull request on the verified legacy squash. The candidate case ID must differ from the legacy case ID.
+
+        .EXAMPLE
+        Start-ReleaseFixturePairCandidate -LegacyPullRequest '7' -Candidate ('a' * 40) -CaseId '124-1'
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*\z')]
+        [string] $LegacyPullRequest,
+
+        [Parameter(Mandatory)]
+        [string] $Candidate,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*-[1-9][0-9]*\z')]
+        [string] $CaseId
+    )
+
+    if ($Candidate -ceq $legacyBaseline) {
+        throw 'The candidate SHA must differ from the published baseline, which routes to the legacy workflow.'
+    }
+    $legacy = Get-ReleaseFixtureLegacyEvidence -PullRequest $LegacyPullRequest
+    if ($CaseId -ceq $legacy.case.caseId) {
+        throw "The candidate case needs a different case ID than the legacy case $($legacy.case.caseId)."
+    }
+    Assert-ReleaseFixtureRepository -Lane 'Candidate'
+    $main = Get-ReleaseFixtureMain -RepositoryApi $fixtureApi
+    if ($main -cne $legacy.case.source) {
+        throw "Fixture main at $main must still equal the legacy squash $($legacy.case.source)."
+    }
+    Start-ReleaseFixtureCase -Scenario 'one-step' -Candidate $Candidate -CaseId $CaseId -Lane 'Candidate' `
+        -ExpectedMain $legacy.case.source -Confirm:$false
+}
+
+function Compare-ReleaseFixturePair {
+    <#
+        .SYNOPSIS
+        Compare validated legacy and candidate evidence. Every comparison is returned, including mismatches.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Legacy,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Candidate
+    )
+
+    $legacyTag = [string] $Legacy.release.tag
+    $expectedCandidateTag = ''
+    if ($legacyTag -cmatch "\A$versionCore\z") {
+        $expectedCandidateTag = "v$($Matches.major).$($Matches.minor).$(([bigint] $Matches.patch) + 1)"
+    }
+    $rows = @(
+        @{
+            check     = 'Case IDs differ'
+            value     = $Candidate.case.caseId
+            reference = $Legacy.case.caseId
+            match     = $Legacy.case.caseId -cne $Candidate.case.caseId
+        }
+        @{
+            check     = 'Candidate squash parent is the legacy squash'
+            value     = $Candidate.case.parent
+            reference = $Legacy.case.source
+            match     = $Legacy.case.source -ceq $Candidate.case.parent
+        }
+        @{
+            check     = 'Legacy tag is the first patch on an empty fixture'
+            value     = $Legacy.release.tag
+            reference = 'v0.0.1'
+            match     = $Legacy.release.tag -ceq 'v0.0.1'
+        }
+        @{
+            check     = 'Candidate tag is the legacy tag plus one patch'
+            value     = $Candidate.release.tag
+            reference = $expectedCandidateTag
+            match     = $expectedCandidateTag -cne '' -and $Candidate.release.tag -ceq $expectedCandidateTag
+        }
+        @{
+            check     = 'Legacy release target is its squash'
+            value     = $Legacy.release.target
+            reference = $Legacy.case.source
+            match     = $Legacy.release.target -ceq $Legacy.case.source
+        }
+        @{
+            check     = 'Candidate release target is its squash'
+            value     = $Candidate.release.target
+            reference = $Candidate.case.source
+            match     = $Candidate.release.target -ceq $Candidate.case.source
+        }
+    )
+    @{ rows = $rows; match = @($rows | Where-Object { -not $_.match }).Count -eq 0 }
+}
+
+function Get-ReleaseFixturePairEvidence {
+    <#
+        .SYNOPSIS
+        Validate both lanes and compare their releases.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*\z')]
+        [string] $LegacyPullRequest,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*\z')]
+        [string] $CandidatePullRequest
+    )
+
+    $case = Get-MergedReleaseFixtureCase -PullRequest $CandidatePullRequest -Lane 'Candidate'
+    if ($case.scenario -cne 'one-step') {
+        throw "The candidate case must use the one-step scenario. See $($case.url)."
+    }
+    $report = Wait-ReleaseFixtureReport -Case $case
+    $legacy = Get-ReleaseFixtureLegacyEvidence -PullRequest $LegacyPullRequest -AlsoTag $report.tag -AllowTargetMismatch
+    $release = Assert-ReleaseFixtureStableRelease -Tag $report.tag -Source $case.source -Lane 'Candidate' `
+        -AlsoTag $legacy.report.tag -AllowTargetMismatch
+    $candidate = @{ case = $case; report = $report; release = $release }
+    @{
+        legacy     = $legacy
+        candidate  = $candidate
+        comparison = Compare-ReleaseFixturePair -Legacy $legacy -Candidate $candidate
+    }
+}
+
+function Get-ReleaseFixtureOpenCase {
+    <#
+        .SYNOPSIS
+        Validate an open fixture pull request and bind it to one exact head commit.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*\z')]
+        [string] $PullRequest,
+
+        # The head commit the caller approved. Any other head is stale.
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[0-9a-f]{40}\z')]
+        [string] $ExpectedHead,
+
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate',
+
+        # Accept only a missing-decision case, which is closed without a merge. Without it, refuse that case.
+        [Parameter()]
+        [switch] $ForClose
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    $token = $laneInfo.TokenVariable
+    $api = $laneInfo.Api
+    $url = "$($laneInfo.Url)/pull/$PullRequest"
+    $pull = Invoke-ReleaseFixtureRequest -Path "$api/pulls/$PullRequest" -TokenVariable $token
+    if ($pull.number -ne $PullRequest -or -not (Test-ReleaseFixturePullRequest -PullRequest $pull -Lane $Lane)) {
+        throw "Not a same-repository fixture pull request opened by Shelly: $url"
+    }
+    if ($pull.state -cne 'open' -or $pull.merged -isnot [bool] -or $pull.merged) {
+        throw "The fixture pull request is not open and unmerged: $url"
+    }
+    $caseRef = [regex]::Match($pull.head.ref, '\Arelease-fixture/([1-9][0-9]*-[1-9][0-9]*)\z')
+    if (-not $caseRef.Success -or $pull.commits -ne 1 -or $pull.head.sha -cnotmatch $shaPattern -or
+        $pull.base.sha -cnotmatch $shaPattern) {
+        throw "The fixture pull request does not have the expected branch and single commit: $url"
+    }
+    if ($pull.head.sha -cne $ExpectedHead) {
+        throw "The fixture pull request head $($pull.head.sha) is not the approved head $ExpectedHead. See $url"
+    }
+    $caseId = $caseRef.Groups[1].Value
+    $head = $pull.head.sha
+    $base = $pull.base.sha
+    $main = Get-ReleaseFixtureMain -RepositoryApi $api -TokenVariable $token
+    if ($base -cne $main) {
+        throw "The fixture pull request base $base is stale. Fixture main is $main. See $url"
+    }
+
+    $path = "tests/cases/$caseId.json"
+    $commit = Invoke-ReleaseFixtureRequest -Path "$api/commits/$head" -TokenVariable $token
+    if ($commit.sha -cne $head -or $commit.parents.Count -ne 1 -or $commit.parents[0].sha -cne $base -or
+        $commit.files.Count -ne 1 -or $commit.files[0].filename -cne $path -or $commit.files[0].status -cne 'added') {
+        throw "Expected a head commit at $head with parent $base that only adds $path."
+    }
+    $payload = Get-ReleaseFixtureJson -Path $path -Commit $head -Lane $Lane
+    if ($payload.Count -ne 2 -or $payload.candidate -isnot [string] -or $payload.candidate -cnotmatch $shaPattern -or
+        $payload.scenario -isnot [string] -or $payload.scenario -cnotin $scenarioLabels.Keys) {
+        throw "The case payload at the fixture pull request head is not valid: $url"
+    }
+    if ($payload.scenario -ceq 'missing-decision' -and -not $ForClose) {
+        throw "The missing-decision case must be closed without merging: $url"
+    }
+    if ($payload.scenario -cne 'missing-decision' -and $ForClose) {
+        throw "Only a missing-decision case may be closed without merging: $url"
+    }
+    $label = $scenarioLabels[$payload.scenario]
+    $label = $scenarioLabels[$payload.scenario]
+    $labels = @($pull.labels | ForEach-Object { $_['name'] })
+    if (($labels -join ' ') -cne $label) {
+        throw "The fixture pull request labels must be exactly '$label' for the $($payload.scenario) scenario. See $url"
+    }
+    $activity = 'opened'
+    if ($label -cne '') {
+        $activity = 'labeled'
+    }
+    @{
+        lane      = $Lane
+        number    = $pull.number
+        url       = $url
+        caseId    = $caseId
+        candidate = $payload.candidate
+        scenario  = $payload.scenario
+        event     = 'pull_request'
+        activity  = $activity
+        head      = $head
+        base      = $base
+        label     = $label
+    }
+}
+
+function Wait-ReleaseFixtureCheck {
+    <#
+        .SYNOPSIS
+        Wait for the exact head commit's fixture checks. Fail on a failed check or a timeout.
+
+        .DESCRIPTION
+        A labeled case has two pull request events, opened and labeled. Each event must finish every required check with success.
+    #>
+    [OutputType([void])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Case,
+
+        [Parameter()]
+        [double] $TimeoutSeconds = 600,
+
+        [Parameter()]
+        [double] $PollSeconds = 30
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name ($Case['lane'] ?? 'Candidate')
+    $expectedSuites = 1
+    if ($Case.label -cne '') {
+        $expectedSuites = 2
+    }
+    $branch = "release-fixture/$($Case.caseId)"
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    $missing = @()
+    do {
+        # First find the completed Release-Test.yml runs of this exact pull request and head. Their suites are the only trusted suites.
+        $runsPath = "$($laneInfo.Api)/actions/workflows/$prWorkflowFile/runs?event=pull_request&head_sha=$($Case.head)&per_page=100"
+        $runsResponse = Invoke-ReleaseFixtureRequest -Path $runsPath -Anonymous
+        $workflowRuns = $runsResponse['workflow_runs']
+        if ($workflowRuns -isnot [array] -or $runsResponse['total_count'] -ne $workflowRuns.Count -or $workflowRuns.Count -gt 100) {
+            throw "GitHub did not return a complete $prWorkflowFile run list for $($Case.head)."
+        }
+        $running = $false
+        $trustedSuites = @()
+        foreach ($workflowRun in $workflowRuns) {
+            $numbers = @($workflowRun['pull_requests'] | ForEach-Object { $_['number'] })
+            if ($workflowRun['path'] -cne $prWorkflowPath -or $workflowRun['event'] -cne 'pull_request' -or
+                $workflowRun['head_sha'] -cne $Case.head -or $workflowRun['head_branch'] -cne $branch -or
+                $workflowRun['repository']?['id'] -ne $laneInfo.Id -or $workflowRun['head_repository']?['id'] -ne $laneInfo.Id -or
+                $Case.number -notin $numbers -or $null -eq $workflowRun['check_suite_id']) {
+                throw "Workflow run $($workflowRun['id']) is not a $prWorkflowFile run for pull request #$($Case.number) at $($Case.head)."
+            }
+            if ($workflowRun['status'] -cne 'completed') {
+                $running = $true
+            } elseif ($workflowRun['conclusion'] -cne 'success') {
+                throw "Fixture workflow run $($workflowRun['id']) concluded $($workflowRun['conclusion']). See $($workflowRun['html_url'])"
+            } else {
+                $trustedSuites += $workflowRun['check_suite_id']
+            }
+        }
+        $missing = @()
+        if ($trustedSuites.Count -lt $expectedSuites) {
+            $missing = @("$($trustedSuites.Count) of $expectedSuites successful $prWorkflowFile runs")
+        }
+        if (-not $running -and $missing.Count -eq 0) {
+            # Then require the named jobs inside those trusted suites.
+            $checkPath = "$($laneInfo.Api)/commits/$($Case.head)/check-runs?per_page=100"
+            $response = Invoke-ReleaseFixtureRequest -Path $checkPath -Anonymous
+            $runs = $response['check_runs']
+            if ($runs -isnot [array] -or $response['total_count'] -ne $runs.Count -or $runs.Count -gt 100) {
+                throw "GitHub did not return a complete check run list for $($Case.head)."
+            }
+            $pending = $false
+            foreach ($run in $runs) {
+                if ($run['head_sha'] -cne $Case.head) {
+                    throw "Fixture check '$($run['name'])' belongs to $($run['head_sha']), not the approved head $($Case.head)."
+                }
+                if ($run['status'] -cne 'completed') {
+                    $pending = $true
+                } elseif ($run['conclusion'] -cin $failedConclusions) {
+                    throw "Fixture check '$($run['name'])' concluded $($run['conclusion']) for $($Case.head). See $($run['html_url'])"
+                } elseif ($run['conclusion'] -cnotin 'success', 'skipped', 'neutral') {
+                    throw "Fixture check '$($run['name'])' has an unexpected conclusion for $($Case.head)."
+                }
+            }
+            # A suite counts only when it is a trusted suite and holds every required job with success.
+            $complete = 0
+            $bySuite = @($runs | Where-Object { $_['app']['id'] -eq $actionsAppId -and $_['check_suite']['id'] -in $trustedSuites } |
+                    Group-Object { $_['check_suite']['id'] })
+            foreach ($suite in $bySuite) {
+                $passed = @($suite.Group | Where-Object { $_['conclusion'] -ceq 'success' } | ForEach-Object { $_['name'] })
+                $absent = @($requiredChecks | Where-Object { $_ -cnotin $passed })
+                if ($absent.Count -eq 0) {
+                    $complete++
+                } else {
+                    $missing += "suite $($suite.Name) lacks $($absent -join ', ')"
+                }
+            }
+            if ($complete -lt $expectedSuites) {
+                $missing += "$complete of $expectedSuites complete suites"
+            } else {
+                $missing = @()
+            }
+            $running = $pending
+        }
+        if (-not $running -and $missing.Count -eq 0) {
+            return
+        }
+        if ($elapsed.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+            Start-Sleep -Milliseconds ([int] (1000 * [Math]::Min($PollSeconds, [Math]::Max(0, $TimeoutSeconds - $elapsed.Elapsed.TotalSeconds))))
+        }
+    } while ($elapsed.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+    $detail = 'checks are still running'
+    if (-not $running -and $missing.Count -gt 0) {
+        $detail = "required successful checks are missing: $($missing -join ', ')"
+    }
+    throw "Fixture checks for $($Case.head) did not pass in time: $detail. See $($Case.url)."
+}
+
+function Merge-ReleaseFixtureCase {
+    <#
+        .SYNOPSIS
+        Squash merge an open fixture pull request after its exact head passes the fixture checks.
+
+        .DESCRIPTION
+        The merge request carries the approved head SHA, so GitHub refuses it if the head moved. The result must be one squash commit
+        that adds only the case file and has the validated base as its only parent.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*\z')]
+        [string] $PullRequest,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[0-9a-f]{40}\z')]
+        [string] $ExpectedHead,
+
+        [Parameter()]
+        [ValidateSet('Candidate', 'Legacy')]
+        [string] $Lane = 'Candidate',
+
+        [Parameter()]
+        [double] $TimeoutSeconds = 600,
+
+        [Parameter()]
+        [double] $PollSeconds = 30
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name $Lane
+    $case = Get-ReleaseFixtureOpenCase -PullRequest $PullRequest -ExpectedHead $ExpectedHead -Lane $Lane
+    # The head holds the trusted files that run after the merge. This covers a resumed case as well as a new one.
+    Assert-ReleaseFixtureSeed -Main $ExpectedHead -Lane $Lane
+    Wait-ReleaseFixtureCheck -Case $case -TimeoutSeconds $TimeoutSeconds -PollSeconds $PollSeconds
+    # Read the pull request again so a push or a main change during the wait stops the merge.
+    $case = Get-ReleaseFixtureOpenCase -PullRequest $PullRequest -ExpectedHead $ExpectedHead -Lane $Lane
+    if (-not $PSCmdlet.ShouldProcess($case.url, "Squash merge head $ExpectedHead")) {
+        return
+    }
+    $mergePath = "$($laneInfo.Api)/pulls/$PullRequest/merge"
+    $result = Invoke-ReleaseFixtureRequest -Method PUT -Path $mergePath -TokenVariable $laneInfo.TokenVariable -Body @{
+        sha          = $ExpectedHead
+        merge_method = 'squash'
+    }
+    if ($result['merged'] -isnot [bool] -or -not $result['merged'] -or $result['sha'] -cnotmatch $shaPattern) {
+        throw "GitHub did not merge the fixture pull request: $($case.url)"
+    }
+    $merged = Get-MergedReleaseFixtureCase -PullRequest $PullRequest -Lane $Lane
+    if ($merged.source -cne $result['sha'] -or $merged.head -cne $ExpectedHead -or $merged.parent -cne $case.base -or
+        $merged.caseId -cne $case.caseId -or $merged.candidate -cne $case.candidate -or $merged.scenario -cne $case.scenario) {
+        throw "The merged fixture pull request does not match the approved case, head, and base: $($case.url)"
+    }
+    $merged
+}
+
+function Close-ReleaseFixtureCase {
+    <#
+        .SYNOPSIS
+        Close an open missing-decision fixture pull request without merging it.
+
+        .DESCRIPTION
+        Validate the same case, head, base, scope, and labels as a merge first. Then send one request that only sets the state to closed.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*\z')]
+        [string] $PullRequest,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[0-9a-f]{40}\z')]
+        [string] $ExpectedHead
+    )
+
+    $laneInfo = Get-ReleaseFixtureLane -Name 'Candidate'
+    $case = Get-ReleaseFixtureOpenCase -PullRequest $PullRequest -ExpectedHead $ExpectedHead -ForClose
+    if (-not $PSCmdlet.ShouldProcess($case.url, 'Close without merging')) {
+        return
+    }
+    $result = Invoke-ReleaseFixtureRequest -Method PATCH -Path "$($laneInfo.Api)/pulls/$PullRequest" -TokenVariable $laneInfo.TokenVariable -Body @{
+        state = 'closed'
+    }
+    if ($result['state'] -cne 'closed' -or $result['merged'] -isnot [bool] -or $result['merged']) {
+        throw "GitHub did not close the fixture pull request without a merge: $($case.url)"
+    }
+    $case
+}
+
+function Invoke-ReleaseFixtureRun {
+    <#
+        .SYNOPSIS
+        Run one ordinary scenario: open the case, verify the open report, then merge it and verify the push report.
+
+        .DESCRIPTION
+        A missing-decision case has no merge. After the open report is verified, close only that validated pull request.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Scenario,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[0-9a-f]{40}\z')]
+        [string] $Candidate,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*-[1-9][0-9]*\z')]
+        [string] $CaseId,
+
+        # Receives one progress line for each completed step.
+        [Parameter()]
+        [scriptblock] $Progress = {},
+
+        [Parameter()]
+        [double] $TimeoutSeconds = 600,
+
+        [Parameter()]
+        [double] $PollSeconds = 30
+    )
+
+    if (-not $PSCmdlet.ShouldProcess("Fixture case $CaseId", "Run the $Scenario scenario")) {
+        return
+    }
+    $case = Start-ReleaseFixtureCase -Scenario $Scenario -Candidate $Candidate -CaseId $CaseId -Confirm:$false
+    Add-ReleaseFixtureLabel -Case $case -Confirm:$false
+    & $Progress "Opened fixture pull request [#$($case.number)]($($case.url)) at head $($case.head)."
+    $openReport = Wait-ReleaseFixtureReport -Case $case
+    $publishesPatch = $case.scenario -cin $patchReleaseScenarios
+    $expectedPatchTag = $case.nextPatchTag
+    if ($publishesPatch -and "v$($openReport.version)" -cne $expectedPatchTag) {
+        throw "The fixture plan reported version '$($openReport.version)', not the expected patch $expectedPatchTag. See $($openReport.run)."
+    }
+    & $Progress "Verified open report [$($openReport.run)]($($openReport.run))."
+
+    if ($case.scenario -ceq 'missing-decision') {
+        $null = Close-ReleaseFixtureCase -PullRequest ([string] $case.number) -ExpectedHead $case.head -Confirm:$false
+        & $Progress "Closed pull request #$($case.number) without merging."
+        return @{ case = $case; openReport = $openReport; merged = $null; pushReport = $null }
+    }
+
+    $merged = Merge-ReleaseFixtureCase -PullRequest ([string] $case.number) -ExpectedHead $case.head -Lane 'Candidate' `
+        -TimeoutSeconds $TimeoutSeconds -PollSeconds $PollSeconds -Confirm:$false
+    & $Progress "Checks passed and squash merged pull request #$($case.number) as $($merged.source)."
+    $pushReport = Wait-ReleaseFixtureReport -Case $merged
+    if ($publishesPatch -and ($pushReport.tag -cne $expectedPatchTag -or "v$($pushReport.version)" -cne $expectedPatchTag)) {
+        $actualPatch = "version '$($pushReport.version)' and tag '$($pushReport.tag)'"
+        throw "The fixture push reported $actualPatch, not the expected patch $expectedPatchTag. See $($pushReport.run)."
+    }
+    & $Progress "Verified push report [$($pushReport.run)]($($pushReport.run))."
+    @{ case = $case; openReport = $openReport; merged = $merged; pushReport = $pushReport }
+}
+
+function Invoke-ReleaseFixtureLegacy {
+    <#
+        .SYNOPSIS
+        Finish the legacy lane alone: open or resume the legacy case, merge it after its checks pass, and verify v0.0.1.
+
+        .DESCRIPTION
+        This needs no candidate. Without LegacyPullRequest, open a new legacy case. With LegacyPullRequest and LegacyHead, resume that
+        open legacy pull request after validating its exact head, base, payload, labels, and the empty release inventory. Never write
+        to a resumed pull request before its checks pass.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*-[1-9][0-9]*\z')]
+        [string] $CaseId,
+
+        [Parameter()]
+        [AllowEmptyString()]
+        [ValidatePattern('\A(?:[1-9][0-9]*)?\z')]
+        [string] $LegacyPullRequest = '',
+
+        [Parameter()]
+        [AllowEmptyString()]
+        [ValidatePattern('\A(?:[0-9a-f]{40})?\z')]
+        [string] $LegacyHead = '',
+
+        # Receives one progress line for each completed step.
+        [Parameter()]
+        [scriptblock] $Progress = {},
+
+        [Parameter()]
+        [double] $TimeoutSeconds = 600,
+
+        [Parameter()]
+        [double] $PollSeconds = 30
+    )
+
+    if (($LegacyPullRequest -ceq '') -ne ($LegacyHead -ceq '')) {
+        throw 'Supply both the legacy pull request number and its exact head SHA to resume, or neither to start a new legacy case.'
+    }
+    if (-not $PSCmdlet.ShouldProcess('Fixture repository', 'Run the legacy lane')) {
+        return
+    }
+
+    if ($LegacyPullRequest -ceq '') {
+        $legacyOpen = Start-ReleaseFixtureLegacyCase -CaseId $CaseId -Confirm:$false
+        Add-ReleaseFixtureLabel -Case $legacyOpen -Confirm:$false
+        $LegacyPullRequest = [string] $legacyOpen.number
+        $LegacyHead = $legacyOpen.head
+        & $Progress "Opened legacy fixture pull request [#$LegacyPullRequest]($($legacyOpen.url)) at head $LegacyHead."
+    } else {
+        $legacyOpen = Get-ReleaseFixtureOpenCase -PullRequest $LegacyPullRequest -ExpectedHead $LegacyHead -Lane 'Legacy'
+        if ($legacyOpen.scenario -cne 'one-step' -or $legacyOpen.candidate -cne $legacyBaseline) {
+            throw "The legacy case must use the one-step scenario with the pinned baseline $legacyBaseline. See $($legacyOpen.url)."
+        }
+        Assert-ReleaseFixtureRepository -Lane 'Legacy'
+        Assert-ReleaseFixtureEmptyInventory -Lane 'Legacy'
+        foreach ($open in (Invoke-ReleaseFixtureRequest -Path "$fixtureApi/pulls?state=open" -Paged)) {
+            if ($open.head.ref -clike 'release-fixture/*' -and $open.number -ne $legacyOpen.number -and
+                (Test-ReleaseFixturePullRequest -PullRequest $open)) {
+                throw "Fixture pull request #$($open.number) is also open. Finish or close it before the pair runs."
+            }
+        }
+        & $Progress "Resumed legacy fixture pull request [#$LegacyPullRequest]($($legacyOpen.url)) at head $LegacyHead."
+    }
+
+    $merged = Merge-ReleaseFixtureCase -PullRequest $LegacyPullRequest -ExpectedHead $LegacyHead -Lane 'Legacy' `
+        -TimeoutSeconds $TimeoutSeconds -PollSeconds $PollSeconds -Confirm:$false
+    & $Progress "Checks passed and squash merged legacy pull request #$LegacyPullRequest as $($merged.source)."
+    $report = Wait-ReleaseFixtureReport -Case $merged
+    $evidence = Get-ReleaseFixtureLegacyEvidence -PullRequest $LegacyPullRequest
+    & $Progress "Verified legacy bot report [$($report.run)]($($report.run)) and tag $($report.tag)."
+    $evidence
+}
+
+function Invoke-ReleaseFixturePair {
+    <#
+        .SYNOPSIS
+        Run the whole baseline-first pair: legacy, then candidate, with fixture merges and bot report checks.
+
+        .DESCRIPTION
+        Without LegacyPullRequest, open a new legacy case. With LegacyPullRequest and LegacyHead, resume that open legacy pull request
+        after validating its exact head, base, payload, labels, and the empty release inventory. Never write to a resumed pull request
+        before its checks pass.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[0-9a-f]{40}\z')]
+        [string] $Candidate,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*-[1-9][0-9]*\z')]
+        [string] $LegacyCaseId,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('\A[1-9][0-9]*-[1-9][0-9]*\z')]
+        [string] $CandidateCaseId,
+
+        [Parameter()]
+        [AllowEmptyString()]
+        [ValidatePattern('\A(?:[1-9][0-9]*)?\z')]
+        [string] $LegacyPullRequest = '',
+
+        [Parameter()]
+        [AllowEmptyString()]
+        [ValidatePattern('\A(?:[0-9a-f]{40})?\z')]
+        [string] $LegacyHead = '',
+
+        # Receives one progress line for each completed step.
+        [Parameter()]
+        [scriptblock] $Progress = {},
+
+        [Parameter()]
+        [double] $TimeoutSeconds = 600,
+
+        [Parameter()]
+        [double] $PollSeconds = 30
+    )
+
+    if ($LegacyPullRequest -ceq '' -and $LegacyHead -cne '') {
+        throw 'A legacy head SHA needs the legacy pull request number.'
+    }
+    if (-not $PSCmdlet.ShouldProcess('Fixture repository', 'Run the baseline-first pair')) {
+        return
+    }
+    $wait = @{ TimeoutSeconds = $TimeoutSeconds; PollSeconds = $PollSeconds }
+
+    if ($LegacyPullRequest -cne '' -and $LegacyHead -ceq '') {
+        # The legacy pull request is already merged. Verify it exactly and continue without a second merge.
+        $legacy = Get-ReleaseFixtureLegacyEvidence -PullRequest $LegacyPullRequest
+        & $Progress "Continued from verified merged legacy pull request #$LegacyPullRequest ($($legacy.case.source)), tag $($legacy.report.tag)."
+    } else {
+        $legacyParameters = @{
+            CaseId            = $LegacyCaseId
+            LegacyPullRequest = $LegacyPullRequest
+            LegacyHead        = $LegacyHead
+            Progress          = $Progress
+        }
+        $legacy = Invoke-ReleaseFixtureLegacy @legacyParameters @wait -Confirm:$false
+        $LegacyPullRequest = [string] $legacy.case.number
+    }
+
+    $candidateOpen = Start-ReleaseFixturePairCandidate -LegacyPullRequest $LegacyPullRequest -Candidate $Candidate `
+        -CaseId $CandidateCaseId -Confirm:$false
+    Add-ReleaseFixtureLabel -Case $candidateOpen -Confirm:$false
+    $candidatePullRequest = [string] $candidateOpen.number
+    & $Progress "Opened candidate fixture pull request [#$candidatePullRequest]($($candidateOpen.url)) at head $($candidateOpen.head)."
+    $openReport = Wait-ReleaseFixtureReport -Case $candidateOpen
+    & $Progress "Verified candidate open report [$($openReport.run)]($($openReport.run))."
+    $null = Merge-ReleaseFixtureCase -PullRequest $candidatePullRequest -ExpectedHead $candidateOpen.head -Lane 'Candidate' @wait -Confirm:$false
+    & $Progress "Checks passed and squash merged candidate pull request #$candidatePullRequest."
+
+    Get-ReleaseFixturePairEvidence -LegacyPullRequest $LegacyPullRequest -CandidatePullRequest $candidatePullRequest
+}
+
+Export-ModuleMember -Function @(
+    'Get-ReleaseFixtureOpenCase'
+    'Close-ReleaseFixtureCase'
+    'Invoke-ReleaseFixtureRun'
+    'Wait-ReleaseFixtureCheck'
+    'Merge-ReleaseFixtureCase'
+    'Invoke-ReleaseFixturePair'
+    'Invoke-ReleaseFixtureLegacy'
+    'Get-ReleaseFixtureLegacyEvidence'
+    'Start-ReleaseFixtureLegacyCase'
+    'Start-ReleaseFixturePairCandidate'
+    'Get-ReleaseFixturePairEvidence'
+    'Compare-ReleaseFixturePair'
+    'Resolve-ReleaseFixtureCandidate'
+    'Start-ReleaseFixtureCase'
+    'Assert-ReleaseFixtureSeed'
+    'Add-ReleaseFixtureLabel'
+    'Get-MergedReleaseFixtureCase'
+    'Find-ReleaseFixtureReport'
+    'Wait-ReleaseFixtureReport'
+)

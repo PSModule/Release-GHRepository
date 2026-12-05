@@ -1,0 +1,182 @@
+BeforeAll {
+    Import-Module (Join-Path $PSScriptRoot 'LegacyCase.psm1') -Force
+
+    $script:repository = 'PSModule/Release-GHRepository-Test'
+    $script:candidate = '750abed0ecab02394554b610dc3aa191e75e3248'
+    $script:squash = 'c' * 40
+    $script:workflow = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\.github\workflows\Legacy-Release-Test.yml') -Raw
+}
+
+Describe 'Legacy fixture case' {
+    BeforeEach {
+        $caseFile = "{`"scenario`":`"one-step`",`"candidate`":`"$candidate`"}"
+        $script:arguments = @{
+            Repository   = $repository
+            RepositoryId = 1477027955
+            EventPayload = @{
+                action       = 'closed'
+                pull_request = @{
+                    number           = 3
+                    merged           = $true
+                    user             = @{ id = 314722336; login = 'psmodule-s-shelly[bot]' }
+                    base             = @{ ref = 'main'; repo = @{ id = 1477027955; full_name = $repository } }
+                    head             = @{ ref = 'release-fixture/123-1'; sha = 'b' * 40; repo = @{ id = 1477027955; full_name = $repository } }
+                    labels           = @(@{ name = 'release:patch' })
+                    merge_commit_sha = $squash
+                }
+            }
+            Commit       = @{
+                sha     = $squash
+                parents = @(@{ sha = 'a' * 40 })
+                commit  = @{ verification = @{ verified = $true } }
+            }
+            CommitFiles  = @(@{ filename = 'tests/cases/123-1.json'; status = 'added' })
+            HeadCase     = $caseFile
+            SquashCase   = $caseFile
+        }
+    }
+
+    It 'accepts the verified one-step squash for the pinned candidate' {
+        $case = Get-LegacyFixtureCase @arguments
+
+        $case.Id | Should -BeExactly '123-1'
+        $case.Source | Should -BeExactly $squash
+        $case.Head | Should -BeExactly ('b' * 40)
+        $case.Candidate | Should -BeExactly $candidate
+        $case.Scenario | Should -BeExactly 'one-step'
+    }
+
+    It 'rejects another repository or repository ID' {
+        $arguments.Repository = 'PSModule/Release-GHRepository-Test-Legacy'
+        { Get-LegacyFixtureCase @arguments } | Should -Throw '*Only*'
+        $arguments.Repository = $repository
+        $arguments.RepositoryId = 77
+        { Get-LegacyFixtureCase @arguments } | Should -Throw '*Only*'
+    }
+
+    It 'rejects <Name>' -ForEach @(
+        @{ Name = 'an unmerged pull request'; Change = { $arguments.EventPayload.pull_request.merged = $false } }
+        @{ Name = 'a fork'; Change = { $arguments.EventPayload.pull_request.head.repo.id = 5 } }
+        @{ Name = 'a head repo with another name'; Change = { $arguments.EventPayload.pull_request.head.repo.full_name = 'x/y' } }
+        @{ Name = 'a base other than main'; Change = { $arguments.EventPayload.pull_request.base.ref = 'dev' } }
+        @{ Name = 'another author'; Change = { $arguments.EventPayload.pull_request.user.id = 42 } }
+        @{ Name = 'an ordinary branch'; Change = { $arguments.EventPayload.pull_request.head.ref = 'feature/x' } }
+        @{ Name = 'a non-numeric run ID'; Change = { $arguments.EventPayload.pull_request.head.ref = 'release-fixture/abc-1' } }
+        @{ Name = 'another release label'; Change = { $arguments.EventPayload.pull_request.labels = @(@{ name = 'release:minor' }) } }
+        @{ Name = 'a second release label'; Change = { $arguments.EventPayload.pull_request.labels += @{ name = 'release:skip' } } }
+        @{ Name = 'a legacy major label'; Change = { $arguments.EventPayload.pull_request.labels += @{ name = 'major' } } }
+        @{ Name = 'a legacy feature label'; Change = { $arguments.EventPayload.pull_request.labels += @{ name = 'feature' } } }
+        @{ Name = 'a legacy ignore label'; Change = { $arguments.EventPayload.pull_request.labels += @{ name = 'NoRelease' } } }
+        @{ Name = 'an unrelated extra label'; Change = { $arguments.EventPayload.pull_request.labels += @{ name = 'documentation' } } }
+        @{ Name = 'a missing label'; Change = { $arguments.EventPayload.pull_request.labels = @() } }
+        @{ Name = 'an unverified squash'; Change = { $arguments.Commit.commit.verification.verified = $false } }
+        @{ Name = 'a merge commit with two parents'; Change = { $arguments.Commit.parents += @{ sha = 'd' * 40 } } }
+        @{ Name = 'a squash that is not the merge commit'; Change = { $arguments.Commit.sha = 'e' * 40 } }
+        @{ Name = 'an extra changed file'; Change = { $arguments.CommitFiles += @{ filename = 'README.md'; status = 'modified' } } }
+        @{ Name = 'a modified case file'; Change = { $arguments.CommitFiles[0].status = 'modified' } }
+        @{ Name = 'a case file for another run'; Change = { $arguments.CommitFiles[0].filename = 'tests/cases/9-9.json' } }
+        @{ Name = 'a case that changed after review'; Change = { $arguments.SquashCase = '{"scenario":"one-step","candidate":"' + ('f' * 40) + '"}' } }
+        @{ Name = 'another scenario'; Change = {
+                $other = '{"scenario":"staged","candidate":"' + $candidate + '"}'
+                $arguments.HeadCase = $other; $arguments.SquashCase = $other
+            }
+        }
+        @{ Name = 'another candidate'; Change = {
+                $other = '{"scenario":"one-step","candidate":"' + ('f' * 40) + '"}'
+                $arguments.HeadCase = $other; $arguments.SquashCase = $other
+            }
+        }
+        @{ Name = 'an extra case property'; Change = {
+                $other = '{"scenario":"one-step","candidate":"' + $candidate + '","x":1}'
+                $arguments.HeadCase = $other; $arguments.SquashCase = $other
+            }
+        }
+    ) {
+        & $Change
+        { Get-LegacyFixtureCase @arguments } | Should -Throw
+    }
+}
+
+Describe 'Legacy case routing' {
+    It 'owns only cases pinned to the published legacy action' {
+        Test-LegacyCase -CaseJson "{`"scenario`":`"one-step`",`"candidate`":`"$candidate`"}" | Should -BeTrue
+        Test-LegacyCase -CaseJson ('{"scenario":"one-step","candidate":"' + ('f' * 40) + '"}') | Should -BeFalse
+        Test-LegacyCase -CaseJson 'not json' | Should -BeFalse
+        Test-LegacyCase -CaseJson '[]' | Should -BeFalse
+    }
+}
+
+Describe 'Legacy publication gate' {
+    BeforeEach {
+        $script:inventory = @{
+            tags     = @(@{ name = 'v1.2.9'; sha = 'a' * 40 }, @{ name = 'v1.2.10'; sha = 'b' * 40 })
+            releases = @(@{ tag = 'v1.2.9'; id = 1; draft = $false; prerelease = $false }, @{ tag = 'v1.2.10'; id = 2; draft = $false; prerelease = $false })
+        }
+    }
+
+    It 'starts at v0.0.1 in an empty inventory' {
+        Get-LegacyExpectedTag -MainSha $squash -Source $squash -Inventory @{ tags = @(); releases = @() } |
+            Should -BeExactly 'v0.0.1'
+    }
+
+    It 'bumps the patch number of the latest release numerically' {
+        Get-LegacyExpectedTag -MainSha $squash -Source $squash -Inventory $inventory -LatestTag 'v1.2.10' |
+            Should -BeExactly 'v1.2.11'
+    }
+
+    It 'rejects <Name>' -ForEach @(
+        @{ Name = 'a main that moved'; Change = { $script:main = 'd' * 40 } }
+        @{ Name = 'a latest tag that is not stable'; Change = { $script:latest = 'v1.2.3-beta1' } }
+        @{ Name = 'releases without a latest release'; Change = { $script:latest = '' } }
+        @{ Name = 'an existing tag for the next version'; Change = { $inventory.tags += @{ name = 'v1.2.11'; sha = 'c' * 40 } } }
+        @{ Name = 'an existing release for the next version'; Change = {
+                $inventory.releases += @{ tag = 'v1.2.11'; id = 3; draft = $true; prerelease = $false }
+            }
+        }
+    ) {
+        $script:main = $squash
+        $script:latest = 'v1.2.10'
+        & $Change
+        { Get-LegacyExpectedTag -MainSha $main -Source $squash -Inventory $inventory -LatestTag $latest } | Should -Throw
+    }
+}
+
+Describe 'Legacy workflow contract' {
+    It 'invokes the pinned published action with legacy inputs only' {
+        $workflow | Should -Match 'uses: PSModule/Release-GHRepository@750abed0ecab02394554b610dc3aa191e75e3248'
+        foreach ($input in "AutoPatching: 'false'", "AutoCleanup: 'false'", "CreateMajorTag: 'false'",
+            "CreateMinorTag: 'false'", 'PatchLabels: release:patch', "WhatIf: 'false'") {
+            $workflow | Should -Match ([regex]::Escape($input))
+        }
+        $workflow | Should -Not -Match '(?m)^\s+(Mode|ReleasePlan|DefaultBump):'
+        (Join-Path $PSScriptRoot '..\.github\auto-release.yml') | Should -Not -Exist
+    }
+
+    It 'grants contents write only to the publishing job' {
+        ([regex]::Matches($workflow, 'contents: write')).Count | Should -Be 1
+        $publish = $workflow.Substring($workflow.IndexOf('  Publish:'), $workflow.IndexOf('  Verify:') - $workflow.IndexOf('  Publish:'))
+        $publish | Should -Match 'contents: write'
+        $workflow | Should -Match '(?m)^permissions: \{\}'
+    }
+
+    It 'uses only the job token and never persists it outside the publishing job' {
+        $workflow | Should -Not -Match 'secrets\.'
+        ([regex]::Matches($workflow, 'persist-credentials: true')).Count | Should -Be 1
+        $workflow | Should -Not -Match 'pull_request_target|workflow_dispatch|\bpush:'
+    }
+
+    It 'shares the candidate lane concurrency group and runs jobs only for legacy cases' {
+        $workflow | Should -Match '(?m)^  group: Release-GHRepository-Test$'
+        ([regex]::Matches($workflow, "needs\.Select\.outputs\.caseId != ''")).Count | Should -BeGreaterOrEqual 3
+    }
+
+    It 'guards on this repository, a merged Shelly case, and main' {
+        foreach ($guard in "github.repository == 'PSModule/Release-GHRepository-Test'",
+            "github.repository_id == '1477027955'",
+            "github.event.action == 'closed'", 'github.event.pull_request.merged == true',
+            'head.repo.id == github.event.pull_request.base.repo.id', 'user.id == 314722336',
+            "'psmodule-s-shelly[bot]'", "'release-fixture/'") {
+            $workflow | Should -Match ([regex]::Escape($guard))
+        }
+    }
+}
