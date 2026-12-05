@@ -3,12 +3,12 @@
 The goal of this harness is in the [fixture acceptance specification](Fixture-Acceptance-Spec.md). This guide describes the
 current implementation, which does not yet meet that specification.
 
-Rollout order:
+**Run legacy coverage first.** The one-shot comparison is optional and cannot resume after the legacy rollout.
 
-1. Land the harness on producer `main` before [#109](https://github.com/PSModule/Release-GHRepository/pull/109).
-2. Run the legacy baseline from producer `main` and verify the release in the fixture repository.
-3. Test the exact #109 candidate before merging it. Adapt the fixture matrix as needed. Do not weaken the legacy assertions.
-4. After the first pair passes, enable the [automatic check](#test-a-producer-pull-request-automatically).
+1. [Verify and retain the `v0.0.1` baseline](#verify-the-historical-legacy-baseline) before you deploy the new seed.
+2. Deploy the approved seed, check the label prerequisites, and [run all eight legacy cases](#test-documented-v203-behavior).
+3. [Test the exact candidate separately](#test-the-exact-candidate-after-the-legacy-matrix) with the current fixture inventory.
+4. Enable the [automatic candidate check](#test-a-producer-pull-request-automatically) after both sets of evidence pass.
 
 ## Test a producer pull request automatically
 
@@ -16,8 +16,9 @@ Open release code pull requests in `PSModule/Release-GHRepository` against `main
 repository or from a fork. The **Fixture Candidate Request** workflow starts when a pull request changes `action.yml`
 or `src/`. It runs when the pull request opens, reopens, or gets a new head commit.
 
-After the first verified legacy and candidate pair, set the producer Actions variable `RELEASE_FIXTURE_PR_TESTS` to `true`.
-This is a one-time setting. Until then, the automatic fixture job is skipped. Use the manual modes below for the first pair.
+After the legacy matrix and the [separate exact-candidate case](#test-the-exact-candidate-after-the-legacy-matrix) pass, set
+the producer Actions variable `RELEASE_FIXTURE_PR_TESTS` to `true`. A one-shot pair is not required. Until then, the
+automatic fixture job is skipped.
 
 The request workflow does not use credentials, check out code, or send artifacts. **Fixture Test** runs from the
 trusted producer workflow commit. It uses GitHub's request metadata and checks the pull request through the API. If the
@@ -33,17 +34,17 @@ and release evidence. For an already-open pull request, use the manual `candidat
 
 ## Trusted fixture seed
 
-This repository owns the fixture workflows, scenario contract, runner, oracle, and baseline scripts with their tests.
-The seed in `fixtures/release-fixture/seed` contains the exact trusted files from fixture `main` at
-`d1a37576ffdb4be89cc183df6a5700d3e2769d9c`. Make changes to these files in a producer pull request. After approval, update
-the runtime copy in the fixture repository to match. Do not make independent code changes in the fixture repository.
+This repository owns the fixture workflows, scenario contract, runner, oracle, and baseline checks.
+The seed in `fixtures/release-fixture/seed` started from fixture `main` at `d1a37576ffdb4be89cc183df6a5700d3e2769d9c`.
+After approval, make the runtime copy match the producer seed exactly, including removal of the old `tests-baseline/` files.
+Do not make independent code changes in the fixture repository.
 
 Before it writes a case, the driver compares the fixture tree with the producer seed by path, file mode, and Git blob SHA.
 Only known repository metadata, such as the README, and regular `tests/cases/<run>-<attempt>.json` files are exempt.
 A missing, changed, or unexpected file fails the run. The same check applies before a merge, including a legacy resume.
 Path matching is case-sensitive and includes hidden paths. The preflight does not repair the runtime copy.
 
-The seed files keep their exact bytes (`-text -whitespace` in `.gitattributes`). Do not reformat them.
+The seed files keep their exact bytes (`-text -whitespace` in `.gitattributes`). Do not reformat unrelated seed files.
 
 Maintenance check: `Assert-ReleaseFixtureSeed -Main <fixture main SHA>` with a read token prints nothing when the files match.
 
@@ -86,6 +87,16 @@ The `staged`, `one-step`, and `configured-default` push reports must include a s
 For a patch release, the driver calculates the expected version from the greatest stable release before it opens the case.
 It refuses to merge if the candidate plans a different version. The push report must include the expected version and tag.
 
+| Existing candidate case | Behavior it checks |
+| --- | --- |
+| `preview` | Calculate a patch plan and run with `WhatIf`; release and tag inventory must not change. |
+| `staged` | Pass the unchanged plan from Calculate to Publish and publish one patch at the tested squash. |
+| `one-step` | Calculate and publish a patch in one invocation at the tested squash. |
+| `configured-default` | Without a label, plan and publish a patch from the caller's `DefaultBump` input. |
+| `missing-decision` | Calculate fails without a decision; the positive control with a caller default succeeds. Close without merging. |
+| `skip` | The candidate recognizes `release:skip` and merges without a release or tag. |
+| `ci-failure` | The pushed commit fails the intentional CI check; publishing is blocked and inventory stays unchanged. |
+
 Finish or close the open fixture pull request before you start another case. If you merge it, verify its push report before you start
 another case. If fixture `main` is not at the greatest published stable release source, complete an explicit patch case such as `staged`
 before you start `configured-default` or `missing-decision`. The driver includes the exact stable-to-main range in the pull request notes.
@@ -94,6 +105,12 @@ The producer checks out only its workflow commit. Shelly credentials are used on
 The driver sends only the scenario and exact candidate SHA as case data; it does not supply Shelly credentials to fixture jobs.
 
 ## Compare against the published baseline
+
+This one-shot comparison is optional. A new pair requires an empty release and tag inventory. To resume after the
+legacy merge, fixture `main` must still be the legacy squash and the only release and tag must be `v0.0.1` at that commit.
+The legacy seed deployment advances fixture `main`; the matrix adds releases and tags. The pair cannot resume from
+fixture PR 8 after this rollout. Keep its evidence and use the ordinary candidate check instead. Do not reset the fixture,
+delete releases or tags, or relax the pair's checks.
 
 After the workflow lands on `main`, open [Fixture Pair Test](https://github.com/PSModule/Release-GHRepository/actions/workflows/Fixture-Pair-Test.yml)
 in the producer repository, `PSModule/Release-GHRepository`. Select **Run workflow** and branch `main` for each step. You need write
@@ -132,7 +149,7 @@ For each lane, the driver does these steps:
    `candidate_pr` number (an open pull request from this repository).
 2. It waits up to the timeout for the fixture checks of the exact head. The reads are unauthenticated and GET-only. They are limited
    to one fixture commit: the runs of `Release-Test.yml` for the event `pull_request`, and the check runs. Only `Release-Test.yml`
-   runs count (the legacy workflow runs only on closed). Each accepted run must be complete with success, and must match the exact
+   runs count. Each accepted run must be complete with success, and must match the exact
    workflow path, event, head SHA, case branch, fixture repository (as base and head), and pull request number. Any other run for that
    head fails the job. The driver then reads the check runs, checks that every one has the exact head SHA, and groups the required jobs
    `Select the case and record the inventory` and `Test the exact commit` by check suite. A suite counts only if it is one of the
@@ -150,8 +167,7 @@ pull request can be open. The driver does not change the pull request until all 
 
 [PSModule/Release-GHRepository-Test#6](https://github.com/PSModule/Release-GHRepository-Test/pull/6) cannot resume. Fixture
 `main` advanced from `d1a3757` to `a12ee22` without changing the trusted seed. The old checks do not apply to a new base.
-With authorization, close that pull request without merging. Then start a new `run-legacy` with no inputs. Do not update
-the old case branch.
+Do not update the old case branch. The successful replacement was fixture PR 8.
 
 ### Fixture authorization
 
@@ -161,21 +177,23 @@ bypass. The workflow does not change these rules. GitHub Flow still applies to p
 
 The Shelly App needs no `Checks` permission. Do not add it. The unauthenticated read has the GitHub limit of 60 requests each hour for each runner IP address. The driver polls every 30 seconds, and one poll uses one request while a run is still pending (two when the runs are complete). A wait of ten minutes therefore uses at most about 40 requests. Each process also stops itself after 50 unauthenticated requests, which is the budget for both lanes of one job. If GitHub refuses the read, the job fails.
 
-### Get the before result first (`run-legacy`)
+### Get only the one-shot baseline (`run-legacy`, `one-step`)
 
-`run-legacy` needs no candidate input. It opens a new legacy case, or resumes an eligible open legacy pull request when you set
+Select `run-legacy` with `legacy_scenario=one-step`. It opens a new legacy case, or resumes an eligible open pull request when you set
 `legacy_pr` and `legacy_head` together. It waits for the checks, squash merges the exact head, and verifies the bot report and
 the `v0.0.1` release and tag against the tested squash commit. It uses the same code as `run-pair` and needs the same token and
 prerequisites. Record the workflow run, fixture pull request, squash SHA, and release URL before testing the candidate.
 
-To finish the pair later, run `run-pair` with `candidate_pr` and `legacy_pr` only (no `legacy_head`). The driver verifies the merged legacy case with the same exact checks (head, one-file squash, report, tag, release target, and unchanged fixture `main`). It does not merge the legacy case again. A merged case with a different state fails the job.
+To finish the pair later, run `run-pair` with `candidate_pr` and `legacy_pr` only (no `legacy_head`). The driver reads the exact merge
+SHA from the pull request's `merged` timeline event. It verifies the head, one-file squash, report, tag, release target, and unchanged
+fixture `main`. It does not merge the legacy case again. A missing or ambiguous merge event fails the job.
 
 Step-by-step modes remain available when the steps below are selected.
 
 | Step | Inputs | Result |
 | --- | --- | --- |
 | `run-pair` | `candidate_pr`; optional `legacy_pr` with `legacy_head` (resume an open case) or alone (continue from a merged case) | Runs both lanes, merges, verifies, and compares. |
-| `run-legacy` | Optional `legacy_pr` with `legacy_head` | Finishes only the legacy lane. |
+| `run-legacy` | `legacy_scenario=one-step`; optional `legacy_pr` with `legacy_head` | Finishes only the legacy half of the pair. |
 | `start-legacy` | None | Opens the legacy pull request and adds `release:patch`. |
 | `start-candidate` | `candidate_pr` (open producer pull request), `legacy_pr` | Checks the legacy evidence, then opens the candidate pull request on the legacy squash. |
 | `compare` | `legacy_pr`, `candidate_fixture_pr` | Verifies both cases and compares them. |
@@ -202,18 +220,103 @@ release or tag in the inventory, a one-file squash that has other changes, or a 
 Each step mints one token that is scoped to the fixture repository. The start steps request write access. The `compare` step requests
 read access only. The workflow shares the concurrency group of Fixture Test, so only one fixture workflow runs at a time.
 
-Limits of this first case: it covers only the `one-step` scenario with `release:patch`. The legacy workflow reports after the squash
-merge and does not report at pull request open. The driver finds each report only by the exact schema 2 fields. It does not prove that
-the legacy workflow is correct. After the pair finishes, keep both fixture releases as evidence. This workflow cannot start another pair
-with that inventory.
+Limits of the pair: it covers only `one-step` with `release:patch`. Its legacy result comes from the squash merge, not an open
+pull request. Keep both releases as evidence. The pair cannot start again with that inventory.
 
-## Run unit tests without credentials
+## Verify the historical legacy baseline
 
-[Fixture Driver Test](../.github/workflows/Fixture-Driver-Test.yml) runs the unit tests on pull requests. To run them locally
-from the repository root, use PowerShell 7.4 or later, Pester 5.7.1 or later, and [yq v4](https://github.com/mikefarah/yq) on `PATH`:
+Before the seed deployment, use the producer checkout with the merge recovery fix. Set `GH_TOKEN` to a token with
+read access to fixture contents and pull requests. From the producer repository root, run:
 
 ```powershell
-Invoke-Pester -Path ./tests/ReleaseFixture.Tests.ps1, ./tests/ReleaseFixturePair.Tests.ps1, ./tests/ReleaseFixtureMerge.Tests.ps1
+Import-Module .\.github\scripts\ReleaseFixture.psm1
+$legacy = Get-ReleaseFixtureLegacyEvidence -PullRequest 8
+$main = gh api --method GET repos/PSModule/Release-GHRepository-Test/git/ref/heads/main --jq .object.sha
+if ($LASTEXITCODE -ne 0 -or $main -cne $legacy.case.source -or $main -cne '85c5a611586dfaba8d646de475db82468b952048') {
+    throw 'Fixture main does not match the verified legacy squash.'
+}
 ```
 
-These tests substitute the driver's REST boundary. They do not use credentials or exercise the live fixture workflows.
+The driver verifies the pinned action, original head and parent, one-file squash, bot report, and only release and tag.
+Keep [PSModule/Release-GHRepository-Test#8](https://github.com/PSModule/Release-GHRepository-Test/pull/8), its
+[fixture run](https://github.com/PSModule/Release-GHRepository-Test/actions/runs/47457497452), the verified head and
+squash SHAs, and the [`v0.0.1` release](https://github.com/PSModule/Release-GHRepository-Test/releases/tag/v0.0.1).
+That tag must stay at the tested squash. This check is read-only. Run it before deployment because it checks the
+original one-release inventory, not the later matrix inventory.
+
+## Test documented v2.0.3 behavior
+
+The legacy scenarios run the published action at `750abed0ecab02394554b610dc3aa191e75e3248` in
+`PSModule/Release-GHRepository-Test`. They need an existing stable `v` release and its tag, not a completed pair.
+The new scenarios have not run live.
+
+Before the first dispatch:
+
+- Deploy the [approved seed](#trusted-fixture-seed) from producer `main` byte for byte. Verify the deployed fixture `main` SHA with
+  `Assert-ReleaseFixtureSeed` from the matching producer checkout.
+- Use the existing [Shelly authorization](#fixture-authorization). Retain `v0.0.1` and finish or close any open fixture case.
+- The fixture already has the namespaced bump labels. With approval, add the exact bare labels `NoRelease` and `prerelease`.
+  If an exact label is missing, the driver refuses the affected case before it creates a branch.
+- Do not add a repository default configuration file. The settings case uses `tests/config/legacy-auto-release.yml` in the seed.
+
+Use **Fixture Pair Test** on producer `main`. Select `run-legacy` and one `legacy_scenario`. Leave all pull request inputs
+empty. Run one case at a time in the order shown, and verify its report before you start the next. In this order, the
+minor case starts with a nonzero patch, and the major case starts with both a nonzero minor and a nonzero patch.
+
+| Order | `legacy_scenario` | PR label | Expected result |
+| --- | --- | --- | --- |
+| 1 | `legacy-no-release` | `NoRelease` | Action succeeds without a release or tag write, even with the default `AutoPatching` on. |
+| 2 | `legacy-auto-off` | None | The action tries the existing stable version. Require the exact action step to show GitHub's duplicate-tag rejection and an unchanged inventory. |
+| 3 | `legacy-patch` | `release:patch` | Explicit patch bump with `AutoPatching` off. |
+| 4 | `legacy-minor` | `release:minor` | Minor bump and patch reset, with `AutoPatching` off. |
+| 5 | `legacy-auto-on` | None | The omitted `AutoPatching` input defaults to on and creates a patch release. |
+| 6 | `legacy-settings` | None | The seeded test file sets `AutoPatching: true` and overrides the explicit `false` caller input. |
+| 7 | `legacy-major` | `release:major` | Major bump and minor and patch reset, with `AutoPatching` off. |
+| 8 | `legacy-prerelease` | `prerelease` | The real `labeled` event on an open PR publishes the first prerelease in its branch series and posts a comment with its link. |
+
+For closed cases, the driver waits for the exact head checks and squash merges only that head. The fixture tests the squash
+and computes the expected tag from GitHub's latest stable release, independent of the output of the action. A stable tag must
+point to that squash. In the prerelease case, the fixture verifies the open head and checks that its tag points to the same
+head. It verifies the action's comment, then the driver closes the PR without a merge. For all cases the inventory oracle
+checks that no other release or tag changed.
+
+For every case, retain the producer run, fixture PR and bot report, fixture run, action SHA, and tested commit. Keep the
+release and exact tag target when the case publishes. For no-write cases, retain the `tag: null` and successful oracle
+verdict; for `legacy-auto-off`, also retain the rejected tag (`duplicateTag`) and the action step log. Keep the prerelease comment as evidence.
+
+The default `NoRelease` ignore label is not `release:skip`. v2.0.3 accepts configured bump-label names, but recognizes only
+the literal `prerelease` label for prerelease mode. It has no `DefaultBump`, plan handoff, or staging-push mode. The
+[MSX Release Management design](https://msx.no/docs/Capabilities/release-management/design/) describes newer behavior, not
+the published v2.0.3 contract. The live lane tests only the first prerelease and its PR comment. It does not test repeat
+prereleases after a `synchronize` event, title or notes overrides, alias movement, or cleanup. All cases disable alias
+tags and `AutoCleanup`: legacy cleanup can delete releases not marked as prereleases.
+
+If a scenario fails, inspect the exact fixture PR and run in the summary before you start another scenario. The matrix
+does not use the pair's resume inputs or the candidate push recovery path.
+
+## Test the exact candidate after the legacy matrix
+
+After all legacy cases pass, run [Fixture Test](../.github/workflows/Fixture-Test.yml) on producer `main` with
+`scenario=one-step` and `candidate_pr=109` for [#109](https://github.com/PSModule/Release-GHRepository/pull/109).
+Leave `fixture_pr` empty. Do not use **Fixture Pair Test** or reset the inventory.
+
+The driver pins the open PR's exact head and computes the expected patch from the greatest stable release in the
+fixture at that time. The expected tag is not fixed at `v0.0.2`. Keep the exact candidate SHA, fixture PR, run URLs,
+tested squash, and verified release and tag target. If the producer PR head changes, test the new head before you use
+the result to enable automatic checks.
+
+## Check historical evidence without writing to the fixture
+
+[Fixture Driver Test](../.github/workflows/Fixture-Driver-Test.yml) reads the real GitHub API on producer pull requests.
+It checks the retained `v0.0.1` release, tag target, and bot report from fixture PR 8. It also checks that the driver rejects
+fixture PR 6, which GitHub closed without merging. The check permits newer releases and does not require fixture `main` to
+stay at the historical squash. Set `GH_TOKEN` to a token with read access to the fixture. Run this command from
+the repository root with PowerShell 7.4 or later:
+
+```powershell
+.\tests\Test-ReleaseFixtureEvidence.ps1
+```
+
+This check does not write to the fixture or run a new release. The fixture keeps non-mocked Pester checks for case selection
+and inventory validation. These checks do not prove release behavior. Only a new run of the selected fixture case verifies
+that behavior for the selected action SHA.

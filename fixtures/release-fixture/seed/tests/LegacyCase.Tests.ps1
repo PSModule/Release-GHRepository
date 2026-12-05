@@ -32,7 +32,7 @@ Describe 'Legacy fixture case' {
             }
             CommitFiles  = @(@{ filename = 'tests/cases/123-1.json'; status = 'added' })
             HeadCase     = $caseFile
-            SquashCase   = $caseFile
+            SourceCase   = $caseFile
         }
     }
 
@@ -44,6 +44,32 @@ Describe 'Legacy fixture case' {
         $case.Head | Should -BeExactly ('b' * 40)
         $case.Candidate | Should -BeExactly $candidate
         $case.Scenario | Should -BeExactly 'one-step'
+    }
+
+    It 'selects a labeled open prerelease at its exact one-file head' {
+        $pull = $arguments.EventPayload.pull_request
+        $pull.merged = $false
+        $pull.state = 'open'
+        $pull.labels = @(@{ name = 'prerelease' })
+        $pull.base.sha = 'a' * 40
+        $pull.Remove('merge_commit_sha')
+        $arguments.EventPayload.action = 'labeled'
+        $arguments.EventPayload.label = @{ name = 'prerelease' }
+        $arguments.Commit.sha = $pull.head.sha
+        $caseFile = '{"scenario":"legacy-prerelease","candidate":"' + $candidate + '"}'
+        $arguments.HeadCase = $caseFile
+        $arguments.SourceCase = $caseFile
+
+        $result = Get-LegacyFixtureCase @arguments
+
+        $result.Scenario | Should -BeExactly 'legacy-prerelease'
+        $result.Source | Should -BeExactly $pull.head.sha
+
+        $arguments.Commit.parents[0].sha = 'e' * 40
+        { Get-LegacyFixtureCase @arguments } | Should -Throw '*case base*'
+        $arguments.Commit.parents[0].sha = $pull.base.sha
+        $arguments.EventPayload.label.name = 'release:prerelease'
+        { Get-LegacyFixtureCase @arguments } | Should -Throw '*prerelease*'
     }
 
     It 'rejects another repository or repository ID' {
@@ -75,20 +101,20 @@ Describe 'Legacy fixture case' {
         @{ Name = 'an extra changed file'; Change = { $arguments.CommitFiles += @{ filename = 'README.md'; status = 'modified' } } }
         @{ Name = 'a modified case file'; Change = { $arguments.CommitFiles[0].status = 'modified' } }
         @{ Name = 'a case file for another run'; Change = { $arguments.CommitFiles[0].filename = 'tests/cases/9-9.json' } }
-        @{ Name = 'a case that changed after review'; Change = { $arguments.SquashCase = '{"scenario":"one-step","candidate":"' + ('f' * 40) + '"}' } }
+        @{ Name = 'a case that changed after review'; Change = { $arguments.SourceCase = '{}' } }
         @{ Name = 'another scenario'; Change = {
                 $other = '{"scenario":"staged","candidate":"' + $candidate + '"}'
-                $arguments.HeadCase = $other; $arguments.SquashCase = $other
+                $arguments.HeadCase = $other; $arguments.SourceCase = $other
             }
         }
         @{ Name = 'another candidate'; Change = {
                 $other = '{"scenario":"one-step","candidate":"' + ('f' * 40) + '"}'
-                $arguments.HeadCase = $other; $arguments.SquashCase = $other
+                $arguments.HeadCase = $other; $arguments.SourceCase = $other
             }
         }
         @{ Name = 'an extra case property'; Change = {
                 $other = '{"scenario":"one-step","candidate":"' + $candidate + '","x":1}'
-                $arguments.HeadCase = $other; $arguments.SquashCase = $other
+                $arguments.HeadCase = $other; $arguments.SourceCase = $other
             }
         }
     ) {
@@ -110,7 +136,10 @@ Describe 'Legacy publication gate' {
     BeforeEach {
         $script:inventory = @{
             tags     = @(@{ name = 'v1.2.9'; sha = 'a' * 40 }, @{ name = 'v1.2.10'; sha = 'b' * 40 })
-            releases = @(@{ tag = 'v1.2.9'; id = 1; draft = $false; prerelease = $false }, @{ tag = 'v1.2.10'; id = 2; draft = $false; prerelease = $false })
+            releases = @(
+                @{ tag = 'v1.2.9'; id = 1; draft = $false; prerelease = $false }
+                @{ tag = 'v1.2.10'; id = 2; draft = $false; prerelease = $false }
+            )
         }
     }
 
@@ -122,6 +151,26 @@ Describe 'Legacy publication gate' {
     It 'bumps the patch number of the latest release numerically' {
         Get-LegacyExpectedTag -MainSha $squash -Source $squash -Inventory $inventory -LatestTag 'v1.2.10' |
             Should -BeExactly 'v1.2.11'
+    }
+
+    It 'expects <Tag> for <Scenario> from the latest stable release' -ForEach @(
+        @{ Scenario = 'legacy-patch'; Tag = 'v1.2.11' }
+        @{ Scenario = 'legacy-minor'; Tag = 'v1.3.0' }
+        @{ Scenario = 'legacy-major'; Tag = 'v2.0.0' }
+        @{ Scenario = 'legacy-auto-on'; Tag = 'v1.2.11' }
+        @{ Scenario = 'legacy-auto-off'; Tag = '' }
+        @{ Scenario = 'legacy-no-release'; Tag = '' }
+        @{ Scenario = 'legacy-settings'; Tag = 'v1.2.11' }
+        @{ Scenario = 'legacy-prerelease'; Tag = 'v1.2.11-releasefixture1232.1' }
+    ) {
+        Get-LegacyExpectedTag -MainSha $squash -Source $squash -Inventory $inventory -LatestTag 'v1.2.10' `
+            -Scenario $Scenario -CaseId '123-2' | Should -BeExactly $Tag
+    }
+
+    It 'never runs the no-auto-patch release attempt on an empty baseline' {
+        {
+            Get-LegacyExpectedTag -MainSha $squash -Source $squash -Inventory @{ tags = @(); releases = @() } -Scenario 'legacy-auto-off'
+        } | Should -Throw '*existing stable release*'
     }
 
     It 'rejects <Name>' -ForEach @(
@@ -144,18 +193,19 @@ Describe 'Legacy publication gate' {
 Describe 'Legacy workflow contract' {
     It 'invokes the pinned published action with legacy inputs only' {
         $workflow | Should -Match 'uses: PSModule/Release-GHRepository@750abed0ecab02394554b610dc3aa191e75e3248'
-        foreach ($input in "AutoPatching: 'false'", "AutoCleanup: 'false'", "CreateMajorTag: 'false'",
+        foreach ($setting in "AutoPatching: 'false'", "AutoCleanup: 'false'", "CreateMajorTag: 'false'",
             "CreateMinorTag: 'false'", 'PatchLabels: release:patch', "WhatIf: 'false'") {
-            $workflow | Should -Match ([regex]::Escape($input))
+            $workflow | Should -Match ([regex]::Escape($setting))
         }
+
         $workflow | Should -Not -Match '(?m)^\s+(Mode|ReleasePlan|DefaultBump):'
         (Join-Path $PSScriptRoot '..\.github\auto-release.yml') | Should -Not -Exist
     }
 
-    It 'grants contents write only to the publishing job' {
-        ([regex]::Matches($workflow, 'contents: write')).Count | Should -Be 1
-        $publish = $workflow.Substring($workflow.IndexOf('  Publish:'), $workflow.IndexOf('  Verify:') - $workflow.IndexOf('  Publish:'))
-        $publish | Should -Match 'contents: write'
+    It 'grants contents write only to the stable and prerelease publishing jobs' {
+        ([regex]::Matches($workflow, 'contents: write')).Count | Should -Be 2
+        $workflow | Should -Match '(?ms)^  Publish:.*?^      contents: write'
+        $workflow | Should -Match '(?ms)^  Prerelease:.*?^      contents: write'
         $workflow | Should -Match '(?m)^permissions: \{\}'
     }
 
@@ -178,5 +228,33 @@ Describe 'Legacy workflow contract' {
             "'psmodule-s-shelly[bot]'", "'release-fixture/'") {
             $workflow | Should -Match ([regex]::Escape($guard))
         }
+    }
+}
+
+Describe 'Legacy duplicate-release log evidence' {
+    BeforeEach {
+        $script:attempt = @(
+            '2026-12-05T00:53:56.5844696Z gh release create v1.2.10 --title v1.2.10 --notes # Test release fixture'
+            '2026-12-05T00:53:56.5844700Z'
+            '2026-12-05T00:53:56.5844710Z Synthetic case notes'
+        ) -join "`n"
+        $script:rejection = @(
+            "2026-12-05T00:53:57.1000000Z HTTP 422: Validation Failed (https://api.github.com/repos/$repository/releases)"
+            '2026-12-05T00:53:57.1000010Z Release.tag_name already exists'
+        ) -join "`n"
+    }
+
+    It 'recognizes the duplicate rejection after the action tries the exact stable tag' {
+        { Assert-LegacyDuplicateReleaseRejection -Tag 'v1.2.10' -Log "$attempt`n$rejection" } | Should -Not -Throw
+    }
+
+    It 'rejects <Name> instead of treating it as duplicate-release evidence' -ForEach @(
+        @{ Name = 'an authentication error'; Change = { "$attempt`n2026-12-05T00:53:57.1000000Z HTTP 403: Forbidden" } }
+        @{ Name = 'another validation error'; Change = { "$attempt`n$($rejection.Replace('already exists', 'is invalid'))" } }
+        @{ Name = 'an attempt for another version'; Change = { "$($attempt.Replace('v1.2.10', 'v1.2.11'))`n$rejection" } }
+        @{ Name = 'an earlier duplicate error'; Change = { "$rejection`n$attempt" } }
+    ) {
+        $log = & $Change
+        { Assert-LegacyDuplicateReleaseRejection -Tag 'v1.2.10' -Log $log } | Should -Throw '*because the release tag already exists*'
     }
 }

@@ -14,6 +14,20 @@ on:
           - start-legacy
           - start-candidate
           - compare
+      legacy_scenario:
+        description: Scenario for run-legacy (one-step is the pair baseline; other cases need an existing stable release)
+        type: choice
+        default: one-step
+        options:
+          - one-step
+          - legacy-patch
+          - legacy-minor
+          - legacy-major
+          - legacy-no-release
+          - legacy-auto-on
+          - legacy-auto-off
+          - legacy-settings
+          - legacy-prerelease
       candidate_pr:
         description: Open producer pull request number to test (run-pair and start-candidate)
         type: string
@@ -104,7 +118,7 @@ jobs:
           LEGACY_HEAD: ${{ inputs.legacy_head }}
         run: ./.github/scripts/Invoke-ReleaseFixture.ps1 -Mode RunPair -Candidate $env:CANDIDATE_SHA -LegacyPullRequest $env:LEGACY_PR -LegacyHead $env:LEGACY_HEAD
   RunLegacy:
-    name: Finish the legacy baseline without a candidate
+    name: Run a legacy case without a candidate
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'PSModule/Release-GHRepository' &&
@@ -120,6 +134,7 @@ jobs:
           CANDIDATE_PR: ${{ inputs.candidate_pr }}
           LEGACY_PR: ${{ inputs.legacy_pr }}
           LEGACY_HEAD: ${{ inputs.legacy_head }}
+          LEGACY_SCENARIO: ${{ inputs.legacy_scenario }}
           CANDIDATE_FIXTURE_PR: ${{ inputs.candidate_fixture_pr }}
         run: |
           if ($env:GITHUB_REPOSITORY -cne 'PSModule/Release-GHRepository' -or $env:GITHUB_REF -cne 'refs/heads/main') {
@@ -127,6 +142,9 @@ jobs:
           }
           if ($env:CANDIDATE_PR -or $env:CANDIDATE_FIXTURE_PR) {
               throw 'The run-legacy step takes no candidate input.'
+          }
+          if ($env:LEGACY_SCENARIO -cne 'one-step' -and ($env:LEGACY_PR -or $env:LEGACY_HEAD)) {
+              throw 'Only the one-step legacy baseline accepts resume inputs.'
           }
           if ([bool] $env:LEGACY_PR -ne [bool] $env:LEGACY_HEAD) {
               throw 'To resume, supply both the open legacy pull request number and its exact head SHA. Otherwise supply neither.'
@@ -152,12 +170,15 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Open or resume, test, merge, and verify the legacy case
+      - name: Run and verify the legacy case
         env:
           GH_TOKEN: ${{ steps.fixture-token.outputs.token }}
           LEGACY_PR: ${{ inputs.legacy_pr }}
           LEGACY_HEAD: ${{ inputs.legacy_head }}
-        run: ./.github/scripts/Invoke-ReleaseFixture.ps1 -Mode RunLegacy -LegacyPullRequest $env:LEGACY_PR -LegacyHead $env:LEGACY_HEAD
+          LEGACY_SCENARIO: ${{ inputs.legacy_scenario }}
+        run: >-
+          ./.github/scripts/Invoke-ReleaseFixture.ps1 -Mode RunLegacy -Scenario $env:LEGACY_SCENARIO
+          -LegacyPullRequest $env:LEGACY_PR -LegacyHead $env:LEGACY_HEAD
   StartLegacy:
     name: Open the legacy baseline pull request
     if: >-

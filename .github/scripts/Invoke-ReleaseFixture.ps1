@@ -29,7 +29,7 @@ param(
     [AllowEmptyString()]
     [string] $LegacyPullRequest,
 
-    # Scenario name for a manual Start or Run.
+    # Scenario name for a manual Start, Run, or RunLegacy.
     [Parameter()]
     [string] $Scenario,
 
@@ -246,8 +246,20 @@ switch ($Mode) {
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @("- $Line")
             Write-Information -MessageData $Line -InformationAction Continue
         }
+        $caseId = "$env:GITHUB_RUN_ID-$(2 * $attempt - 1)"
+        if ($Scenario -and $Scenario -cne 'one-step') {
+            if ($LegacyPullRequest -or $LegacyHead) { throw 'A legacy scenario must start a fresh case.' }
+            $legacy = Invoke-ReleaseFixtureLegacyScenario -Scenario $Scenario -CaseId $caseId -Progress $progress -Confirm:$false
+            $tag = $legacy.report.tag ?? 'none'
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @(
+                ''
+                "Scenario: $Scenario | Action pin: $($legacy.case.candidate) | Tested SHA: $($legacy.case.source) | Tag: $tag"
+                ''
+            )
+            return
+        }
         $parameters = @{
-            CaseId            = "$env:GITHUB_RUN_ID-$(2 * $attempt - 1)"
+            CaseId            = $caseId
             LegacyPullRequest = $LegacyPullRequest
             LegacyHead        = $LegacyHead
             Progress          = $progress

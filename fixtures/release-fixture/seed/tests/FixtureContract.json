@@ -8,5 +8,15 @@
     "missing-decision": "",
     "skip": "release:skip",
     "ci-failure": "release:patch"
+  },
+  "legacyScenarios": {
+    "legacy-patch": "release:patch",
+    "legacy-minor": "release:minor",
+    "legacy-major": "release:major",
+    "legacy-no-release": "NoRelease",
+    "legacy-auto-on": "",
+    "legacy-auto-off": "",
+    "legacy-settings": "",
+    "legacy-prerelease": "prerelease"
   }
 }

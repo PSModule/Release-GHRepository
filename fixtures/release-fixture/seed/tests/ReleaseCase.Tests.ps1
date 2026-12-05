@@ -48,14 +48,23 @@ Describe 'Release fixture case selection' {
         $case.Scenario | Should -BeExactly 'missing-decision'
     }
 
-    It 'leaves a case pinned to the published legacy action to the legacy lane' {
-        @{ scenario = 'one-step'; candidate = '750abed0ecab02394554b610dc3aa191e75e3248' } | ConvertTo-Json | Set-Content -LiteralPath $descriptor
+    It 'leaves the pinned <Scenario> case to the legacy lane' -ForEach @(
+        @{ Scenario = 'one-step' }
+        @{ Scenario = 'legacy-prerelease' }
+    ) {
+        @{ scenario = $Scenario; candidate = '750abed0ecab02394554b610dc3aa191e75e3248' } | ConvertTo-Json | Set-Content -LiteralPath $descriptor
 
         Get-ReleaseFixtureCase -Path $caseRoot -EventName pull_request -Source $source -PullRequests @($pr) |
             Should -BeNullOrEmpty
         $pr.labels = @(@{ name = 'release:patch' }, @{ name = 'major' })
         Get-ReleaseFixtureCase -Path $caseRoot -EventName push -Source $source -PullRequests @($pr) |
             Should -BeNullOrEmpty
+    }
+
+    It 'refuses a legacy-only scenario on a candidate SHA' {
+        @{ scenario = 'legacy-patch'; candidate = $candidate } | ConvertTo-Json | Set-Content -LiteralPath $descriptor
+        { Get-ReleaseFixtureCase -Path $caseRoot -EventName pull_request -Source $source -PullRequests @($pr) } |
+            Should -Throw '*candidate scenario*'
     }
 
     It 'does not select a fixture case from a fork' {
