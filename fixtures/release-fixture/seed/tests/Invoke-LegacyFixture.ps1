@@ -19,9 +19,12 @@ $repository = $env:GITHUB_REPOSITORY
 function Get-GitHubCollection {
     <#
     .SYNOPSIS
-    Reads every page and distinguishes an empty collection from a failed read.
+    Reads every page of a list, including lists nested in response objects.
     #>
-    param([string] $Resource)
+    param(
+        [string] $Resource,
+        [string] $ItemsProperty
+    )
 
     $response = gh api --paginate --slurp "${Resource}?per_page=100"
     if ($LASTEXITCODE -ne 0) { throw "GitHub API read failed for [$Resource]." }
@@ -29,8 +32,13 @@ function Get-GitHubCollection {
     $pages = ConvertFrom-Json -InputObject ($response -join "`n") -AsHashtable -NoEnumerate
     if ($pages -isnot [array] -or $pages.Count -eq 0) { throw "GitHub returned no pages for [$Resource]." }
     foreach ($page in $pages) {
-        if ($page -isnot [array]) { throw "GitHub returned an invalid page for [$Resource]." }
-        $page
+        $items = $page
+        if ($ItemsProperty) {
+            if ($page -isnot [System.Collections.IDictionary]) { throw "GitHub returned an invalid page for [$Resource]." }
+            $items = $page[$ItemsProperty]
+        }
+        if ($items -isnot [array]) { throw "GitHub returned an invalid item list for [$Resource]." }
+        $items
     }
 }
 
@@ -84,7 +92,7 @@ function Get-LegacyPublishStepLog {
         throw 'The duplicate-release case requires a valid workflow run and attempt.'
     }
     $runPath = "repos/$repository/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs"
-    $jobs = @(Get-GitHubCollection -Resource $runPath | ForEach-Object { $_.jobs } |
+    $jobs = @(Get-GitHubCollection -Resource $runPath -ItemsProperty 'jobs' |
             Where-Object { $_.name -ceq 'Run the legacy action on the squash' })
     if ($jobs.Count -ne 1 -or $jobs[0].id -le 0 -or $jobs[0].status -cne 'completed' -or $jobs[0].conclusion -cne 'success' -or
         $jobs[0].head_sha -cne $env:FIXTURE_HEAD -or $jobs[0].run_id -ne $env:GITHUB_RUN_ID -or $jobs[0].run_attempt -ne $env:GITHUB_RUN_ATTEMPT) {
