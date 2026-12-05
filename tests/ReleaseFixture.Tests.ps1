@@ -384,8 +384,12 @@ Describe 'Assert-ReleaseFixtureSeed' {
             '.github/workflows/Legacy-Baseline.yml' = '12eeefd061b223e47fc20a88e473cc5fadd2df99'
             '.github/workflows/Release-Test.yml'    = '3d598ba59a8ef49f7224cfd70339310a2301b286'
         }
-        $legacyWorkflow = 'fixtures\release-fixture\seed\.github\workflows\Legacy-Release-Test.yml'
+        $seedRoot = Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath 'fixtures', 'release-fixture', 'seed'
+        $legacyWorkflow = Join-Path -Path $seedRoot -ChildPath '.github' -AdditionalChildPath 'workflows', 'Legacy-Release-Test.yml'
         $known['.github/workflows/Legacy-Release-Test.yml'] = git hash-object --no-filters -- $legacyWorkflow
+        if ($LASTEXITCODE -ne 0) {
+            throw "Git could not hash the legacy fixture workflow at $legacyWorkflow."
+        }
         $seed = InModuleScope ReleaseFixture { Get-ReleaseFixtureSeed }
         foreach ($path in $known.Keys) {
             $seed[$path] | Should -BeExactly $known[$path]
