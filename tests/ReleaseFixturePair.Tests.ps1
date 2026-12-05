@@ -66,22 +66,18 @@ BeforeAll {
             [string] $CaseId,
 
             [Parameter(Mandatory)]
-            [string] $Head,
-
-            [Parameter(Mandatory)]
-            [string] $Squash
+            [string] $Head
         )
 
         $repo = @{ id = 1477027955; full_name = 'PSModule/Release-GHRepository-Test' }
         @{
-            state            = 'closed'
-            merged           = $true
-            number           = $Number
-            commits          = 1
-            merge_commit_sha = $Squash
-            user             = $script:shelly
-            base             = @{ ref = 'main'; repo = $repo }
-            head             = @{ ref = "release-fixture/$CaseId"; repo = $repo; sha = $Head }
+            state   = 'closed'
+            merged  = $true
+            number  = $Number
+            commits = 1
+            user    = $script:shelly
+            base    = @{ ref = 'main'; repo = $repo }
+            head    = @{ ref = "release-fixture/$CaseId"; repo = $repo; sha = $Head }
         }
     }
 }
@@ -97,7 +93,8 @@ Describe 'Baseline-first pair in one fixture repository' {
             open     = @()
             workflow = $true
             repoId   = 1477027955
-            pulls    = @{ 7 = New-TestPull -Number 7 -CaseId '123-1' -Head $script:legacyHead -Squash $script:legacySquash }
+            pulls    = @{ 7 = New-TestPull -Number 7 -CaseId '123-1' -Head $script:legacyHead }
+            merged   = @{ 7 = $script:legacySquash; 12 = $script:candidateSquash }
             squashes = @{
                 $script:legacySquash    = @{
                     sha     = $script:legacySquash
@@ -171,6 +168,7 @@ Describe 'Baseline-first pair in one fixture repository' {
                 }
                 '\AGET /labels/release%3Apatch\z' { return @{ name = 'release:patch' } }
                 '\AGET /pulls/(?<number>[0-9]+)\z' { return $state.pulls[[int] $Matches.number] }
+                '\AGET /issues/(?<number>[0-9]+)/timeline\z' { return @{ event = 'merged'; commit_id = $state.merged[[int] $Matches.number] } }
                 '\AGET /commits/(?<sha>[0-9a-f]{40})\z' { return $state.squashes[$Matches.sha] }
                 '\AGET /issues/(?<number>[0-9]+)/comments\z' { return @($state.comments[[int] $Matches.number]) }
                 '\APOST /git/refs\z' { return @{ ref = $Body.ref } }
@@ -205,7 +203,7 @@ Describe 'Baseline-first pair in one fixture repository' {
             @{ Name = 'a tag'; Setup = { $script:repo.tags = @(@{ ref = 'refs/tags/v1.0.0' }) }; Error = '*no releases*' }
             @{
                 Name  = 'an open fixture pull request'
-                Setup = { $script:repo.open = @(New-TestPull -Number 3 -CaseId '1-1' -Head ('1' * 40) -Squash ('2' * 40)) }
+                Setup = { $script:repo.open = @(New-TestPull -Number 3 -CaseId '1-1' -Head ('1' * 40)) }
                 Error = '*already open*'
             }
             @{ Name = 'a fixture without the legacy workflow'; Setup = { $script:repo.workflow = $false }; Error = '*HTTP 404*' }
@@ -335,7 +333,7 @@ Describe 'Baseline-first pair in one fixture repository' {
             }
             @{
                 Name  = 'an open fixture pull request'
-                Setup = { $script:repo.open = @(New-TestPull -Number 4 -CaseId '2-1' -Head ('1' * 40) -Squash ('2' * 40)) }
+                Setup = { $script:repo.open = @(New-TestPull -Number 4 -CaseId '2-1' -Head ('1' * 40)) }
                 Error = '*already open*'
             }
         ) {
@@ -366,7 +364,7 @@ Describe 'Baseline-first pair in one fixture repository' {
     Describe 'Get-ReleaseFixturePairEvidence' {
         BeforeEach {
             $script:repo.main = $script:candidateSquash
-            $script:repo.pulls[12] = New-TestPull -Number 12 -CaseId '124-1' -Head $script:candidateHead -Squash $script:candidateSquash
+            $script:repo.pulls[12] = New-TestPull -Number 12 -CaseId '124-1' -Head $script:candidateHead
             $script:repo.releases += @{ tag_name = 'v0.0.2'; draft = $false; prerelease = $false }
             $script:repo.tags += @{ ref = 'refs/tags/v0.0.2' }
             $script:repo.tagSha['v0.0.2'] = $script:candidateSquash

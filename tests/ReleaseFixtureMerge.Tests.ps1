@@ -138,6 +138,7 @@ Describe 'Deterministic fixture merge' {
             $rest = $Path.Substring($script:fixtureApi.Length)
             switch -Regex ("$effectiveMethod $rest") {
                 '\AGET /pulls/6\z' { return $state.pull }
+                '\AGET /issues/6/timeline\z' { return @{ event = 'merged'; commit_id = $script:squash } }
                 '\AGET /git/ref/heads/main\z' { return @{ object = @{ type = 'commit'; sha = $state.main } } }
                 '\AGET /git/trees/(?<sha>[0-9a-f]{40})\?recursive=1\z' { return $state.tree }
                 '\AGET /actions/workflows/Release-Test\.yml/runs\?event=pull_request&head_sha=[0-9a-f]{40}&per_page=100\z' {
@@ -163,7 +164,6 @@ Describe 'Deterministic fixture merge' {
                 '\APUT /pulls/6/merge\z' {
                     $state.pull.state = 'closed'
                     $state.pull.merged = $true
-                    $state.pull.merge_commit_sha = $script:squash
                     return $state.merge
                 }
                 '\APATCH /pulls/6\z' {

@@ -790,13 +790,18 @@ function Get-MergedReleaseFixtureCase {
         throw "The fixture pull request has not been merged: $url"
     }
     $caseRef = [regex]::Match($pull.head.ref, '\Arelease-fixture/([1-9][0-9]*-[1-9][0-9]*)\z')
-    if (-not $caseRef.Success -or $pull.commits -ne 1 -or
-        $pull.head.sha -cnotmatch $shaPattern -or $pull.merge_commit_sha -cnotmatch $shaPattern) {
+    if (-not $caseRef.Success -or $pull.commits -ne 1 -or $pull.head.sha -cnotmatch $shaPattern) {
         throw "The fixture pull request does not have the expected branch and single commit: $url"
     }
     $caseId = $caseRef.Groups[1].Value
     $head = $pull.head.sha
-    $source = $pull.merge_commit_sha
+    # REST 2026-03-10 removed merge_commit_sha from the pull request, but its merge event still identifies the commit.
+    $mergeEvents = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/issues/$PullRequest/timeline" -Paged -TokenVariable $token |
+            Where-Object { $_['event'] -ceq 'merged' })
+    if ($mergeEvents.Count -ne 1 -or $mergeEvents[0]['commit_id'] -isnot [string] -or $mergeEvents[0]['commit_id'] -cnotmatch $shaPattern) {
+        throw "The fixture pull request timeline does not identify one exact merge commit: $url"
+    }
+    $source = $mergeEvents[0]['commit_id']
     $path = "tests/cases/$caseId.json"
     $commit = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/commits/$source" -TokenVariable $token
     if ($commit.sha -cne $source -or $commit.parents.Count -ne 1 -or $commit.files.Count -ne 1 -or

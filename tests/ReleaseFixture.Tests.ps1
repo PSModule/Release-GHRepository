@@ -534,15 +534,18 @@ Describe 'Start-ReleaseFixtureCase' {
 Describe 'Get-MergedReleaseFixtureCase' {
     BeforeEach {
         $script:pull = @{
-            state            = 'closed'
-            merged           = $true
-            number           = 40
-            commits          = 1
-            merge_commit_sha = $script:squashSha
-            user             = $script:shelly
-            base             = @{ ref = 'main'; repo = $script:fixtureRepo }
-            head             = @{ ref = 'release-fixture/123-2'; repo = $script:fixtureRepo; sha = $script:headSha }
+            state   = 'closed'
+            merged  = $true
+            number  = 40
+            commits = 1
+            user    = $script:shelly
+            base    = @{ ref = 'main'; repo = $script:fixtureRepo }
+            head    = @{ ref = 'release-fixture/123-2'; repo = $script:fixtureRepo; sha = $script:headSha }
         }
+        $script:timeline = @(
+            @{ event = 'closed'; commit_id = $null }
+            @{ event = 'merged'; commit_id = $script:squashSha }
+        )
         $script:squash = @{
             sha     = $script:squashSha
             parents = @(@{ sha = $script:mainSha })
@@ -559,6 +562,7 @@ Describe 'Get-MergedReleaseFixtureCase' {
             }
             switch -Wildcard ($Path) {
                 "$script:fixture/pulls/40" { $script:pull }
+                "$script:fixture/issues/40/timeline" { $script:timeline }
                 "$script:fixture/commits/$script:squashSha" { $script:squash }
                 "$script:fixture/contents/tests/cases/123-2.json?ref=*" {
                     $ref = ($Path -split 'ref=')[1]
@@ -574,7 +578,7 @@ Describe 'Get-MergedReleaseFixtureCase' {
         }
     }
 
-    It 'binds the case and head to the exact merged source' {
+    It 'recovers the exact merge from the timeline when REST omits merge_commit_sha' {
         $result = Get-MergedReleaseFixtureCase -PullRequest '40'
         $result.source | Should -BeExactly $script:squashSha
         $result.head | Should -BeExactly $script:headSha
@@ -584,6 +588,19 @@ Describe 'Get-MergedReleaseFixtureCase' {
     It 'refuses a pull request that was only closed' {
         $script:pull.merged = $false
         { Get-MergedReleaseFixtureCase -PullRequest '40' } | Should -Throw '*merged*'
+    }
+
+    It 'refuses a merge identity that is <Name>' -ForEach @(
+        @{ Name = 'missing'; Timeline = { @(@{ event = 'closed'; commit_id = $script:squashSha }) } }
+        @{ Name = 'malformed'; Timeline = { @(@{ event = 'merged'; commit_id = 'main' }) } }
+        @{
+            Name = 'ambiguous'
+            Timeline = { @(@{ event = 'merged'; commit_id = $script:squashSha }, @{ event = 'merged'; commit_id = $script:headSha }) }
+        }
+    ) {
+        $script:timeline = @(& $Timeline)
+        { Get-MergedReleaseFixtureCase -PullRequest '40' } | Should -Throw '*exact merge commit*'
+        Should -Invoke Invoke-ReleaseFixtureRequest -ModuleName ReleaseFixture -Times 0 -Exactly -ParameterFilter { $Path -like '*/commits/*' }
     }
 
     It 'refuses a two-parent merge commit' {

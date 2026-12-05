@@ -168,7 +168,9 @@ The Shelly App needs no `Checks` permission. Do not add it. The unauthenticated 
 the `v0.0.1` release and tag against the tested squash commit. It uses the same code as `run-pair` and needs the same token and
 prerequisites. Record the workflow run, fixture pull request, squash SHA, and release URL before testing the candidate.
 
-To finish the pair later, run `run-pair` with `candidate_pr` and `legacy_pr` only (no `legacy_head`). The driver verifies the merged legacy case with the same exact checks (head, one-file squash, report, tag, release target, and unchanged fixture `main`). It does not merge the legacy case again. A merged case with a different state fails the job.
+To finish the pair later, run `run-pair` with `candidate_pr` and `legacy_pr` only (no `legacy_head`). The driver reads the exact merge
+SHA from the pull request's `merged` timeline event. It verifies the head, one-file squash, report, tag, release target, and unchanged
+fixture `main`. It does not merge the legacy case again. A missing or ambiguous merge event fails the job.
 
 Step-by-step modes remain available when the steps below are selected.
 
