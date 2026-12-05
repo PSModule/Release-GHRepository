@@ -108,20 +108,33 @@ function Invoke-ReleaseFixtureRequest {
 
         # Send no credentials. Only GET for one public fixture commit's check runs and its Release-Test.yml runs is allowed.
         [Parameter()]
-        [switch] $Anonymous
+        [switch] $Anonymous,
+
+        # Read public pull request and commit evidence without a token.
+        [Parameter()]
+        [switch] $PublicEvidence
     )
 
     $headers = @{
         Accept                 = 'application/vnd.github+json'
         'X-GitHub-Api-Version' = '2026-03-10'
     }
-    if ($Anonymous) {
+    if ($Anonymous -or $PublicEvidence) {
         $api = [regex]::Escape($fixtureApi)
-        $workflowFile = [regex]::Escape($prWorkflowFile)
-        $checkRuns = "$api/commits/[0-9a-f]{40}/check-runs\?per_page=100"
-        $workflowRuns = "$api/actions/workflows/$workflowFile/runs\?event=pull_request&head_sha=[0-9a-f]{40}&per_page=100"
-        if ($Method -cne 'GET' -or $null -ne $Body -or $Path -cnotmatch "\A(?:$checkRuns|$workflowRuns)\z") {
-            throw "An anonymous request may only read the check runs and $prWorkflowFile runs of one fixture commit: $Method $Path"
+        if ($PublicEvidence) {
+            $pull = "$api/(?:pulls/[1-9][0-9]*|issues/[1-9][0-9]*/timeline)"
+            $commit = "$api/commits/[0-9a-f]{40}"
+            $case = "$api/contents/tests/cases/[1-9][0-9]*-[1-9][0-9]*\.json\?ref=[0-9a-f]{40}"
+            if ($Anonymous -or $Method -cne 'GET' -or $null -ne $Body -or $Path -cnotmatch "\A(?:$pull|$commit|$case)\z") {
+                throw "A public evidence request may only read a fixture pull request, timeline, commit, or case file: $Method $Path"
+            }
+        } else {
+            $workflowFile = [regex]::Escape($prWorkflowFile)
+            $checkRuns = "$api/commits/[0-9a-f]{40}/check-runs\?per_page=100"
+            $workflowRuns = "$api/actions/workflows/$workflowFile/runs\?event=pull_request&head_sha=[0-9a-f]{40}&per_page=100"
+            if ($Method -cne 'GET' -or $null -ne $Body -or $Path -cnotmatch "\A(?:$checkRuns|$workflowRuns)\z") {
+                throw "An anonymous request may only read the check runs and $prWorkflowFile runs of one fixture commit: $Method $Path"
+            }
         }
         if ($script:anonymousRequests -ge $anonymousLimit) {
             throw "This job used its budget of $anonymousLimit unauthenticated requests. Run it again later."
@@ -310,11 +323,15 @@ function Get-ReleaseFixtureJson {
 
         [Parameter()]
         [ValidateSet('Candidate', 'Legacy')]
-        [string] $Lane = 'Candidate'
+        [string] $Lane = 'Candidate',
+
+        [Parameter()]
+        [switch] $PublicEvidence
     )
 
     $laneInfo = Get-ReleaseFixtureLane -Name $Lane
-    $file = Invoke-ReleaseFixtureRequest -Path "$($laneInfo.Api)/contents/${Path}?ref=$Commit" -TokenVariable $laneInfo.TokenVariable
+    $file = Invoke-ReleaseFixtureRequest -Path "$($laneInfo.Api)/contents/${Path}?ref=$Commit" `
+        -TokenVariable $laneInfo.TokenVariable -PublicEvidence:$PublicEvidence
     if ($file.type -cne 'file' -or $file.encoding -cne 'base64') {
         throw "$Path at $Commit must be a base64-encoded file."
     }
@@ -795,14 +812,17 @@ function Get-MergedReleaseFixtureCase {
 
         [Parameter()]
         [ValidateSet('Candidate', 'Legacy')]
-        [string] $Lane = 'Candidate'
+        [string] $Lane = 'Candidate',
+
+        [Parameter()]
+        [switch] $PublicEvidence
     )
 
     $laneInfo = Get-ReleaseFixtureLane -Name $Lane
-    $token = $laneInfo.TokenVariable
+    $request = @{ TokenVariable = $laneInfo.TokenVariable; PublicEvidence = $PublicEvidence }
     $fixtureApi = $laneInfo.Api
     $fixtureUrl = $laneInfo.Url
-    $pull = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/pulls/$PullRequest" -TokenVariable $token
+    $pull = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/pulls/$PullRequest" @request
     $url = "$fixtureUrl/pull/$PullRequest"
     if ($pull.number -ne $PullRequest -or -not (Test-ReleaseFixturePullRequest -PullRequest $pull -Lane $Lane)) {
         throw "Not a same-repository fixture pull request opened by Shelly: $url"
@@ -817,21 +837,21 @@ function Get-MergedReleaseFixtureCase {
     $caseId = $caseRef.Groups[1].Value
     $head = $pull.head.sha
     # REST 2026-03-10 removed merge_commit_sha from the pull request, but its merge event still identifies the commit.
-    $mergeEvents = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/issues/$PullRequest/timeline" -Paged -TokenVariable $token |
+    $mergeEvents = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/issues/$PullRequest/timeline" -Paged @request |
             Where-Object { $_['event'] -ceq 'merged' })
     if ($mergeEvents.Count -ne 1 -or $mergeEvents[0]['commit_id'] -isnot [string] -or $mergeEvents[0]['commit_id'] -cnotmatch $shaPattern) {
         throw "The fixture pull request timeline does not identify one exact merge commit: $url"
     }
     $source = $mergeEvents[0]['commit_id']
     $path = "tests/cases/$caseId.json"
-    $commit = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/commits/$source" -TokenVariable $token
+    $commit = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/commits/$source" @request
     if ($commit.sha -cne $source -or $commit.parents.Count -ne 1 -or $commit.files.Count -ne 1 -or
         $commit.files[0].filename -cne $path -or $commit.files[0].status -cne 'added') {
         throw "Expected a squash commit at $source that only adds $path."
     }
 
-    $original = Get-ReleaseFixtureJson -Path $path -Commit $head -Lane $Lane
-    $merged = Get-ReleaseFixtureJson -Path $path -Commit $source -Lane $Lane
+    $original = Get-ReleaseFixtureJson -Path $path -Commit $head -Lane $Lane -PublicEvidence:$PublicEvidence
+    $merged = Get-ReleaseFixtureJson -Path $path -Commit $source -Lane $Lane -PublicEvidence:$PublicEvidence
     $legacyScenario = $original['scenario'] -cin $legacyScenarioLabels.Keys
     if ($original.Count -ne 2 -or $merged.Count -ne 2 -or
         $original.candidate -isnot [string] -or $original.candidate -cnotmatch $shaPattern -or

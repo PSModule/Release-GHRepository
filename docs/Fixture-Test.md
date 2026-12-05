@@ -34,9 +34,9 @@ and release evidence. For an already-open pull request, use the manual `candidat
 
 ## Trusted fixture seed
 
-This repository owns the fixture workflows, scenario contract, runner, oracle, and baseline scripts with their tests.
+This repository owns the fixture workflows, scenario contract, runner, oracle, and baseline checks.
 The seed in `fixtures/release-fixture/seed` started from fixture `main` at `d1a37576ffdb4be89cc183df6a5700d3e2769d9c`.
-The new legacy scenarios change these bytes. After approval, update the runtime copy to match the new seed exactly.
+After approval, make the runtime copy match the producer seed exactly, including removal of the old `tests-baseline/` files.
 Do not make independent code changes in the fixture repository.
 
 Before it writes a case, the driver compares the fixture tree with the producer seed by path, file mode, and Git blob SHA.
@@ -287,11 +287,9 @@ verdict; for `legacy-auto-off`, also retain the action failure. Keep the prerele
 The default `NoRelease` ignore label is not `release:skip`. v2.0.3 accepts configured bump-label names, but recognizes only
 the literal `prerelease` label for prerelease mode. It has no `DefaultBump`, plan handoff, or staging-push mode. The
 [MSX Release Management design](https://msx.no/docs/Capabilities/release-management/design/) describes newer behavior, not
-the published v2.0.3 contract. The pinned-source tests cover PR title and note options, moving aliases, and the branch-name
-substring used for cleanup. They also show that a `synchronize` event asks for the same `.1` tag again, not `.2`.
-The live lane tests the first prerelease only. It disables alias tags and `AutoCleanup` in every case: legacy cleanup can
-delete releases not marked as prereleases. The disabled-default live verdict checks the action outcome and the inventory;
-the pinned-source test checks the exact duplicate-version command.
+the published v2.0.3 contract. The live lane tests only the first prerelease and its PR comment. It does not test repeat
+prereleases after a `synchronize` event, title or notes overrides, alias movement, or cleanup. All cases disable alias
+tags and `AutoCleanup`: legacy cleanup can delete releases not marked as prereleases.
 
 If a scenario fails, inspect the exact fixture PR and run in the summary before you start another scenario. The matrix
 does not use the pair's resume inputs or the candidate push recovery path.
@@ -307,17 +305,17 @@ fixture at that time. The expected tag is not fixed at `v0.0.2`. Keep the exact 
 tested squash, and verified release and tag target. If the producer PR head changes, test the new head before you use
 the result to enable automatic checks.
 
-## Run unit tests without credentials
+## Check historical evidence without credentials
 
-[Fixture Driver Test](../.github/workflows/Fixture-Driver-Test.yml) runs the unit tests on pull requests. To run them locally
-from the repository root, use PowerShell 7.4 or later, Pester 6.1.0, and [yq v4](https://github.com/mikefarah/yq) on `PATH`:
+[Fixture Driver Test](../.github/workflows/Fixture-Driver-Test.yml) reads the real GitHub API on producer pull requests.
+It checks the retained `v0.0.1` release, tag target, and bot report from fixture PR 8. It also checks that the driver rejects
+fixture PR 6, which GitHub closed without merging. The check permits newer releases and does not require fixture `main` to
+stay at the historical squash. To run it from the repository root with PowerShell 7.4 or later:
 
 ```powershell
-Import-Module Pester -RequiredVersion 6.1.0
-Invoke-Pester -Path ./tests, ./fixtures/release-fixture/seed/tests
+.\tests\Test-ReleaseFixtureEvidence.ps1
 ```
 
-These tests do not use credentials or exercise the live fixture workflows. To run the pinned-source tests, install the
-`GitHub`, `PSSemVer`, and `powershell-yaml` modules and set `LEGACY_ACTION_PATH` to a local checkout of the exact v2.0.3 SHA.
-Run `Invoke-Pester -Path ./fixtures/release-fixture/seed/tests-baseline`. Those tests intercept `gh` and `git` to record
-what the action would write. They are not live release evidence.
+This check does not write to the fixture or run a new release. The fixture keeps non-mocked Pester checks for case selection
+and inventory validation. These checks do not prove release behavior. Only a new run of the selected fixture case verifies
+that behavior for the selected action SHA.

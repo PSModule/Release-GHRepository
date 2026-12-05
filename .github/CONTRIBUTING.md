@@ -15,5 +15,6 @@ and the [MSX GitHub Actions coding standard](https://msx.no/docs/Coding-Standard
 
 ## Fixture tests
 
-Use Pester 6 and put `yq` on `PATH`. From the repository root, run `Invoke-Pester -Path .\tests`.
-The fixture driver tests do not need credentials. For live checks, follow the [fixture test guide](../docs/Fixture-Test.md).
+Use the designated fixture to test platform behavior with real GitHub events. From the repository root, run
+`.\tests\Test-ReleaseFixtureEvidence.ps1` to check historical evidence with public, read-only requests.
+Follow the [fixture test guide](../docs/Fixture-Test.md) to run new cases.

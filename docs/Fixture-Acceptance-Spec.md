@@ -6,8 +6,8 @@ For the current implementation, see [Fixture-Test.md](Fixture-Test.md).
 ## Intent
 
 A contribution to this repository must prove that the action works. The proof comes from real runs against a real test
-repository. It must not use mocks. One commit on a pull request must be enough to start it. No person takes any
-action for each run.
+repository. Do not substitute GitHub events or API calls, or use historical evidence as proof of a new case.
+One commit on a pull request must be enough to start verification. No person takes any action for each run.
 
 ## Requirements
 

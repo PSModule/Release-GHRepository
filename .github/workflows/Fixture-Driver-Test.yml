@@ -7,8 +7,9 @@ permissions: {}
 
 jobs:
   FixtureDriver:
-    name: Fixture driver unit tests
+    name: Verify historical fixture evidence
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
@@ -17,6 +18,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test the fixture driver without credentials
+      - name: Verify real pull requests, release, and tag through read-only REST calls
         shell: pwsh
-        run: Invoke-Pester -CI -Path ./tests/ReleaseFixture.Tests.ps1, ./tests/ReleaseFixturePair.Tests.ps1, ./tests/ReleaseFixtureMerge.Tests.ps1
+        run: ./tests/Test-ReleaseFixtureEvidence.ps1
