@@ -1,0 +1,82 @@
+name: Release decision
+
+on:
+  workflow_call:
+    outputs:
+      Decision:
+        description: The release or skip decision.
+        value: ${{ jobs.ReleaseDecision.outputs.Decision }}
+      ReleaseVersion:
+        description: The calculated version, if the decision is release.
+        value: ${{ jobs.ReleaseDecision.outputs.ReleaseVersion }}
+      ReleasePlan:
+        description: The source-bound handoff to Publish, if the decision is release.
+        value: ${{ jobs.ReleaseDecision.outputs.ReleasePlan }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  ReleaseDecision:
+    name: Release decision
+    runs-on: ubuntu-24.04
+    outputs:
+      Decision: ${{ steps.calculate.outputs.Decision }}
+      ReleaseVersion: ${{ steps.calculate.outputs.ReleaseVersion }}
+      ReleasePlan: ${{ steps.calculate.outputs.ReleasePlan }}
+    steps:
+      - name: Check out the revision under test
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the pull request snapshot
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: $null = & '.\src\Test-ReleaseDecisionContext.ps1'
+
+      - name: Calculate the release decision
+        id: calculate
+        uses: ./
+        env:
+          PSMODULE_AUTO_RELEASE_CHECK_PUBLISHER: 'true'
+        with:
+          Mode: calculate
+
+      - name: Recheck and report the decision
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_DECISION: ${{ steps.calculate.outputs.Decision }}
+          RELEASE_VERSION: ${{ steps.calculate.outputs.ReleaseVersion }}
+          RELEASE_PLAN: ${{ steps.calculate.outputs.ReleasePlan }}
+          RELEASE_BUMP_SOURCE: ${{ steps.calculate.outputs.BumpSource }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $decision = $env:RELEASE_DECISION
+          $version = $env:RELEASE_VERSION
+          $source = $env:RELEASE_BUMP_SOURCE
+          $hasVersion = -not [string]::IsNullOrWhiteSpace($version)
+          $hasPlan = -not [string]::IsNullOrWhiteSpace($env:RELEASE_PLAN)
+          if ($decision -cnotin @('release', 'skip') -or -not $source -or
+              ($decision -ceq 'release') -ne $hasVersion -or $hasVersion -ne $hasPlan) {
+              throw 'Calculate did not return a complete release decision.'
+          }
+          $summary = [ordered]@{
+              SourceSha  = $env:GITHUB_SHA
+              Decision   = $decision
+              BumpSource = $source
+              Version    = $version
+          }
+          if ($env:GITHUB_EVENT_NAME -ceq 'pull_request') {
+              $checked = & '.\src\Test-ReleaseDecisionContext.ps1'
+              $summary.PullRequest = $checked.Number
+              $summary.BaseBranch = $checked.BaseRef
+              $summary.BaseSha = $checked.BaseSha
+              $summary.HeadSha = $checked.HeadSha
+          }
+          $summary | ConvertTo-Json
