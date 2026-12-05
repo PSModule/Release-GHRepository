@@ -16,5 +16,5 @@ and the [MSX GitHub Actions coding standard](https://msx.no/docs/Coding-Standard
 ## Fixture tests
 
 Use the designated fixture to test platform behavior with real GitHub events. From the repository root, run
-`.\tests\Test-ReleaseFixtureEvidence.ps1` to check historical evidence with public, read-only requests.
+`.\tests\Test-ReleaseFixtureEvidence.ps1` with a read token in `GH_TOKEN` to check historical fixture evidence.
 Follow the [fixture test guide](../docs/Fixture-Test.md) to run new cases.

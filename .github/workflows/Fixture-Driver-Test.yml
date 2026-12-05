@@ -12,6 +12,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      pull-requests: read
     steps:
       - name: Check out the repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -20,4 +21,6 @@ jobs:
 
       - name: Verify real pull requests, release, and tag through read-only REST calls
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: ./tests/Test-ReleaseFixtureEvidence.ps1

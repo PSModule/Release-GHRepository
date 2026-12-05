@@ -8,6 +8,7 @@
 param()
 
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) { throw 'Set GH_TOKEN to a token that can read the public fixture.' }
 $module = Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath '.github', 'scripts', 'ReleaseFixture.psm1'
 Import-Module -Name $module
 
@@ -15,6 +16,7 @@ $fixture = 'PSModule/Release-GHRepository-Test'
 $api = "https://api.github.com/repos/$fixture"
 $headers = @{
     Accept                 = 'application/vnd.github+json'
+    Authorization          = "Bearer $env:GH_TOKEN"
     'X-GitHub-Api-Version' = '2026-03-10'
 }
 $pr = '8'
@@ -23,7 +25,7 @@ $head = 'cfbd78c7b1d040f50f9d5ee05b05bd16d624f89f'
 $tag = 'v0.0.1'
 $run = "https://github.com/$fixture/actions/runs/47457497452"
 
-$case = Get-MergedReleaseFixtureCase -PullRequest $pr -Lane Legacy -PublicEvidence
+$case = Get-MergedReleaseFixtureCase -PullRequest $pr -Lane Legacy
 if ($case.source -cne $source -or $case.head -cne $head -or $case.scenario -cne 'one-step' -or
     $case.candidate -cne '750abed0ecab02394554b610dc3aa191e75e3248') {
     throw "The recovered fixture case does not match the recorded v2.0.3 baseline: $($case.url)"
@@ -49,7 +51,7 @@ if ($release.tag_name -cne $tag -or $release.draft -cne $false -or $release.prer
 
 $closed = $false
 try {
-    $null = Get-MergedReleaseFixtureCase -PullRequest '6' -Lane Legacy -PublicEvidence
+    $null = Get-MergedReleaseFixtureCase -PullRequest '6' -Lane Legacy
 } catch {
     if ($_.Exception.Message -cne "The fixture pull request has not been merged: https://github.com/$fixture/pull/6") { throw }
     $closed = $true

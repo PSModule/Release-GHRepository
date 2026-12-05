@@ -305,12 +305,13 @@ fixture at that time. The expected tag is not fixed at `v0.0.2`. Keep the exact 
 tested squash, and verified release and tag target. If the producer PR head changes, test the new head before you use
 the result to enable automatic checks.
 
-## Check historical evidence without credentials
+## Check historical evidence without writing to the fixture
 
 [Fixture Driver Test](../.github/workflows/Fixture-Driver-Test.yml) reads the real GitHub API on producer pull requests.
 It checks the retained `v0.0.1` release, tag target, and bot report from fixture PR 8. It also checks that the driver rejects
 fixture PR 6, which GitHub closed without merging. The check permits newer releases and does not require fixture `main` to
-stay at the historical squash. To run it from the repository root with PowerShell 7.4 or later:
+stay at the historical squash. Set `GH_TOKEN` to a token with read access to the fixture. Run this command from
+the repository root with PowerShell 7.4 or later:
 
 ```powershell
 .\tests\Test-ReleaseFixtureEvidence.ps1
