@@ -1,4 +1,5 @@
-Set-Variable -Name runtimeRepo -Value 'PSModule/Release-GHRepository-Test-Runtime' -Option ReadOnly
+$fixtureAppId = 4528702
+$fixtureAppSlug = 'psmodule-s-shelly'
 $runtimeScenarios = @(
     'one-step', 'legacy-no-release', 'legacy-auto-off', 'legacy-patch', 'legacy-minor', 'legacy-auto-on',
     'legacy-settings', 'legacy-major', 'legacy-prerelease'
@@ -20,38 +21,24 @@ function Get-ReleaseFixtureRuntimeContext {
         $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]*\z' -or $env:GITHUB_RUN_ATTEMPT -cnotmatch '\A[1-9][0-9]*\z') {
         throw 'Run Fixture Lifecycle only by manual dispatch on protected producer main.'
     }
-    $id = 0L
-    $appId = 0L
-    $botId = 0L
-    if (-not [long]::TryParse($env:RELEASE_FIXTURE_RUNTIME_ID, [ref] $id) -or $id -le 0 -or $id -eq 1477027955 -or
-        -not [long]::TryParse($env:RELEASE_FIXTURE_APP_ID, [ref] $appId) -or $appId -le 0 -or $appId -eq 4528702 -or
-        -not [long]::TryParse($env:RELEASE_FIXTURE_BOT_ID, [ref] $botId) -or $botId -le 0 -or
-        $env:RELEASE_FIXTURE_APP_SLUG -cnotmatch '\A[a-z0-9]+(?:-[a-z0-9]+)*\z' -or
-        $env:RELEASE_FIXTURE_INIT -cnotmatch $shaPattern) {
-        throw 'Register the dedicated fixture repository, installation, bot, and README-only init commit first.'
+    if ($env:RELEASE_FIXTURE_APP_SLUG -cne $fixtureAppSlug -or $env:RELEASE_FIXTURE_INIT -cnotmatch $shaPattern) {
+        throw 'The fixture lifecycle requires Shelly and the registered README-only init commit.'
     }
     @{
-        repositoryId = $id
-        appId        = $appId
-        botId        = $botId
-        botLogin     = "$env:RELEASE_FIXTURE_APP_SLUG[bot]"
-        init         = $env:RELEASE_FIXTURE_INIT
-        run          = $env:GITHUB_RUN_ID
-        attempt      = $env:GITHUB_RUN_ATTEMPT
-        artifact     = "release-fixture-evidence-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+        init     = $env:RELEASE_FIXTURE_INIT
+        run      = $env:GITHUB_RUN_ID
+        attempt  = $env:GITHUB_RUN_ATTEMPT
+        artifact = "release-fixture-evidence-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
     }
 }
 
 function Assert-ReleaseFixtureRuntimeProtection {
     <#
         .SYNOPSIS
-        Verify that only the registered App can move the runtime default branch.
+        Verify that only Shelly can move the fixture default branch.
     #>
     [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)]
-        [hashtable] $Context
-    )
+    param()
 
     $rules = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/rules/branches/main" -Paged)
     $ids = @($rules | ForEach-Object { $_['ruleset_id'] } | Sort-Object -Unique)
@@ -76,16 +63,16 @@ function Assert-ReleaseFixtureRuntimeProtection {
     }
     $actors = $policy['bypass_actors']
     if ($policy['id'] -ne $ids[0] -or $actors -isnot [array] -or $actors.Count -ne 1 -or
-        $actors[0]['actor_type'] -cne 'Integration' -or $actors[0]['actor_id'] -ne $Context.appId -or
+        $actors[0]['actor_type'] -cne 'Integration' -or $actors[0]['actor_id'] -ne $fixtureAppId -or
         $actors[0]['bypass_mode'] -cne 'always') {
-        throw 'The dedicated fixture App must be the only runtime ruleset bypass actor, in always mode.'
+        throw 'Shelly must be the only fixture ruleset bypass actor, in always mode.'
     }
 }
 
 function Get-ReleaseFixtureInitTree {
     <#
         .SYNOPSIS
-        Require the registered init commit to contain only the versioned infrastructure README.
+        Require the registered init to be a root commit with only the versioned infrastructure README.
     #>
     [OutputType([string])]
     [CmdletBinding()]
@@ -94,9 +81,13 @@ function Get-ReleaseFixtureInitTree {
         [string] $Init
     )
 
+    $commit = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/git/commits/$Init"
+    if ($commit['sha'] -cne $Init -or $commit['parents'] -isnot [array] -or $commit.parents.Count -ne 0) {
+        throw "Fixture init $Init must be a root commit without the old history."
+    }
     $tree = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/git/trees/${Init}?recursive=1"
     $expected = Get-ReleaseFixtureSeed
-    if ($tree['sha'] -cnotmatch $shaPattern -or $tree['truncated'] -cne $false -or
+    if ($tree['sha'] -cnotmatch $shaPattern -or $tree.sha -cne $commit['tree']?['sha'] -or $tree['truncated'] -cne $false -or
         $tree['tree'] -isnot [array] -or $tree.tree.Count -ne 1 -or $tree.tree[0]['path'] -cne 'README.md' -or
         $tree.tree[0]['mode'] -cne '100644' -or $tree.tree[0]['type'] -cne 'blob' -or
         $tree.tree[0]['sha'] -cne $expected['README.md']) {
@@ -233,7 +224,7 @@ function Assert-ReleaseFixtureRuntimeBatch {
     )
 
     $context = Get-ReleaseFixtureRuntimeContext
-    if ($null -eq $runtimeFiles -or $fixtureRepo -cne $runtimeRepo -or $Batch.Count -ne 8 -or
+    if ($null -eq $runtimeFiles -or $Batch.Count -ne 8 -or
         $Batch['init'] -cne $context.init -or $Batch['run'] -cne $context.run -or $Batch['attempt'] -cne $context.attempt -or
         $Batch['setup'] -isnot [string] -or $Batch.setup -cnotmatch $shaPattern -or $Batch.setup -ceq $Batch.init -or
         $Batch['main'] -isnot [string] -or $Batch.main -cnotmatch $shaPattern -or
@@ -250,7 +241,7 @@ function Assert-ReleaseFixtureRuntimeBatch {
         if ($label['name'] -cnotin $allowed -or -not $labels.Add($label['name'])) { throw 'Invalid batch-owned label inventory.' }
     }
     Assert-ReleaseFixtureRepository -Runtime
-    Assert-ReleaseFixtureRuntimeProtection -Context $context
+    Assert-ReleaseFixtureRuntimeProtection
     $null = Get-ReleaseFixtureInitTree -Init $Batch.init
     $commit = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/git/commits/$($Batch.setup)"
     if ($commit['sha'] -cne $Batch.setup -or $commit['parents'] -isnot [array] -or
@@ -440,7 +431,7 @@ function Invoke-ReleaseFixtureRuntimeStage {
     $planPath = Join-Path -Path $Directory -ChildPath 'plan.json'
     if ($Stage -ceq 'Run') {
         Assert-ReleaseFixtureRepository -Runtime
-        Assert-ReleaseFixtureRuntimeProtection -Context $Context
+        Assert-ReleaseFixtureRuntimeProtection
         $releases = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/immutable-releases"
         if ($releases['enabled'] -isnot [bool] -or $releases.enabled) {
             throw 'The fixture must allow mutable releases so the batch can be removed.'
@@ -501,7 +492,7 @@ function Invoke-ReleaseFixtureRuntimeStage {
         $evidencePath = Join-Path -Path $Directory -ChildPath 'apply-evidence.json'
         $remove = @{ BatchPath = $batchPath; ReviewedPlanPath = $planPath; EvidencePath = $evidencePath; Apply = $true }
         $completed = Invoke-ReleaseFixtureCleanup @remove -Confirm:$false
-        Assert-ReleaseFixtureRuntimeProtection -Context $Context
+        Assert-ReleaseFixtureRuntimeProtection
         Assert-ReleaseFixtureCleanupIdle
         Assert-ReleaseFixtureRuntimeRefInventory -Main $batch.main -Cases $completed.cases
         $cases = @($completed.cases | ForEach-Object { $_.case })
@@ -577,21 +568,14 @@ function Invoke-ReleaseFixtureLifecycle {
     )
 
     $context = Get-ReleaseFixtureRuntimeContext
-    if (-not $PSCmdlet.ShouldProcess($runtimeRepo, "Run fixture lifecycle stage '$Stage'")) { return }
-    $scope = 'fixtureRepo', 'fixtureApi', 'fixtureUrl', 'fixtureId', 'fixtureBotId', 'fixtureBotLogin', 'runtimeFiles'
-    $saved = @(Get-Variable -Name $scope -Scope Script | ForEach-Object { @{ Name = $_.Name; Value = $_.Value } })
+    if (-not $PSCmdlet.ShouldProcess($fixtureRepo, "Run fixture lifecycle stage '$Stage'")) { return }
+    $saved = $runtimeFiles
     try {
-        $script:fixtureRepo = $runtimeRepo
-        $script:fixtureApi = "/repos/$runtimeRepo"
-        $script:fixtureUrl = "https://github.com/$runtimeRepo"
-        $script:fixtureId = $context.repositoryId
-        $script:fixtureBotId = $context.botId
-        $script:fixtureBotLogin = $context.botLogin
-        $script:runtimeFiles = Get-ReleaseFixtureRuntimeFiles -RepositoryId $fixtureId -BotId $fixtureBotId -BotLogin $fixtureBotLogin
+        $script:runtimeFiles = Get-ReleaseFixtureRuntimeFile
         $readme = Join-Path -Path (Split-Path -Path $seedRoot -Parent) -ChildPath 'runtime' -AdditionalChildPath 'README.md'
         $runtimeFiles.Add('README.md', [IO.File]::ReadAllBytes($readme))
         Invoke-ReleaseFixtureRuntimeStage -Stage $Stage -Directory $Directory -Context $context -ArtifactId $ArtifactId -Confirm:$false
     } finally {
-        foreach ($variable in $saved) { Set-Variable @variable -Scope Script }
+        $script:runtimeFiles = $saved
     }
 }

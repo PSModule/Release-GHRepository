@@ -5,12 +5,10 @@ BeforeAll {
     $root = Split-Path -Path $PSScriptRoot -Parent
     . (Join-Path -Path $root -ChildPath '.github' -AdditionalChildPath 'scripts', 'ReleaseFixture.RuntimeSeed.ps1')
 
-    $script:identity = @{ RepositoryId = 4890010023L; BotId = 4567003218L; BotLogin = 'release-fixture-suite[bot]' }
-    $script:repository = 'PSModule/Release-GHRepository-Test-Runtime'
+    $script:identity = @{ RepositoryId = 1477027955L; BotId = 314722336L; BotLogin = 'psmodule-s-shelly[bot]' }
+    $script:repository = 'PSModule/Release-GHRepository-Test'
     $script:pin = '750abed0ecab02394554b610dc3aa191e75e3248'
-    $eventModule = Join-Path -Path $root -ChildPath 'fixtures' -AdditionalChildPath 'release-fixture', 'seed', 'tests', 'FixtureEvent.psm1'
-    $script:hasFixtureEvent = Test-Path -LiteralPath $eventModule -PathType Leaf
-    $script:files = Get-ReleaseFixtureRuntimeFiles @identity
+    $script:files = Get-ReleaseFixtureRuntimeFile
     $script:installed = Join-Path -Path $PSScriptRoot -ChildPath ".runtime-seed-$([guid]::NewGuid().ToString('N'))"
     foreach ($entry in $files.GetEnumerator()) {
         $path = Join-Path -Path $installed -ChildPath $entry.Key
@@ -43,32 +41,18 @@ Describe 'Release fixture runtime files' {
             'tests/Select-ReleaseFixtureCase.ps1'
             'tests/config/legacy-auto-release.yml'
         )
-        if ($hasFixtureEvent) {
-            $expected += 'tests/FixtureEvent.psm1'
-        }
         ($files.Keys | Sort-Object -CaseSensitive) | Should -BeExactly ($expected | Sort-Object -CaseSensitive)
         $files.ContainsKey('.github/workflows/release-test.yml') | Should -BeFalse
     }
 
-    It 'produces the same bytes each time for the same repository and App identity' {
-        $second = Get-ReleaseFixtureRuntimeFiles @identity
+    It 'produces the same installable bytes for each run' {
+        $second = Get-ReleaseFixtureRuntimeFile
 
         foreach ($path in $files.Keys) {
             [Convert]::ToBase64String($second[$path]) | Should -BeExactly ([Convert]::ToBase64String($files[$path]))
         }
     }
 
-    It 'rejects fixture identities that are invalid or unsafe to put in a workflow' {
-        {
-            Get-ReleaseFixtureRuntimeFiles -RepositoryId 0 -BotId $identity.BotId -BotLogin $identity.BotLogin
-        } | Should -Throw
-        {
-            Get-ReleaseFixtureRuntimeFiles -RepositoryId $identity.RepositoryId -BotId -1 -BotLogin $identity.BotLogin
-        } | Should -Throw
-        {
-            Get-ReleaseFixtureRuntimeFiles -RepositoryId $identity.RepositoryId -BotId $identity.BotId -BotLogin "not'a-bot[bot]"
-        } | Should -Throw
-    }
 }
 
 Describe 'The installed legacy case helper' {
@@ -109,10 +93,10 @@ Describe 'The installed legacy case helper' {
         $case.Scenario | Should -BeExactly 'legacy-prerelease'
     }
 
-    It 'rejects the historical fixture App even on the new runtime repository' {
-        $caseArguments.EventPayload.pull_request.user = @{ id = 314722336; login = 'psmodule-s-shelly[bot]' }
+    It 'rejects a pull request opened by any bot other than Shelly' {
+        $caseArguments.EventPayload.pull_request.user = @{ id = 41898282; login = 'github-actions[bot]' }
 
-        { Get-LegacyFixtureCase @caseArguments } | Should -Throw -ExpectedMessage '*fixture App*'
+        { Get-LegacyFixtureCase @caseArguments } | Should -Throw -ExpectedMessage '*Only Shelly*'
     }
 }
 

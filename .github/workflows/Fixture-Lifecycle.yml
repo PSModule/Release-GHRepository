@@ -6,7 +6,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: published-release-fixture-runtime
+  group: Fixture Test-${{ github.ref }}
   queue: max
 
 defaults:
@@ -24,9 +24,6 @@ jobs:
       actions: read
       contents: read
     env:
-      RELEASE_FIXTURE_RUNTIME_ID: ${{ vars.RELEASE_FIXTURE_RUNTIME_ID }}
-      RELEASE_FIXTURE_APP_ID: ${{ vars.RELEASE_FIXTURE_APP_ID }}
-      RELEASE_FIXTURE_BOT_ID: ${{ vars.RELEASE_FIXTURE_BOT_ID }}
       RELEASE_FIXTURE_INIT: ${{ vars.RELEASE_FIXTURE_INIT }}
     steps:
       - name: Check out the trusted workflow commit
@@ -39,10 +36,10 @@ jobs:
         id: fixture
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ vars.RELEASE_FIXTURE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_FIXTURE_APP_PRIVATE_KEY }}
+          client-id: ${{ secrets.SHELLY_CLIENT_ID }}
+          private-key: ${{ secrets.SHELLY_PRIVATE_KEY }}
           owner: PSModule
-          repositories: Release-GHRepository-Test-Runtime
+          repositories: Release-GHRepository-Test
           permission-administration: read
           permission-actions: read
           permission-checks: read
@@ -65,10 +62,10 @@ jobs:
         if: always() && steps.test.outputs.initialized == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ vars.RELEASE_FIXTURE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_FIXTURE_APP_PRIVATE_KEY }}
+          client-id: ${{ secrets.SHELLY_CLIENT_ID }}
+          private-key: ${{ secrets.SHELLY_PRIVATE_KEY }}
           owner: PSModule
-          repositories: Release-GHRepository-Test-Runtime
+          repositories: Release-GHRepository-Test
           permission-administration: read
           permission-actions: read
           permission-contents: write

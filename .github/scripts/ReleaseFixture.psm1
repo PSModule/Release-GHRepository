@@ -79,8 +79,8 @@ function Get-ReleaseFixtureLane {
         [switch] $Runtime
     )
 
-    if ($Runtime -and ($null -eq $runtimeFiles -or $fixtureRepo -cne $runtimeRepo)) {
-        throw 'Runtime operations require the registered disposable fixture context.'
+    if ($Runtime -and $null -eq $runtimeFiles) {
+        throw 'Runtime operations require the protected fixture lifecycle context.'
     }
     @{
         Name          = $Name
@@ -129,7 +129,7 @@ function Invoke-ReleaseFixtureRequest {
             $legacyScenarioLabels.Values | Where-Object { $_ } | ForEach-Object { "$fixtureApi/labels/$([uri]::EscapeDataString($_))" }
         )
         if ($Anonymous -or $Paged -or $null -ne $Body -or $TokenVariable -cne 'GH_TOKEN' -or
-            $null -eq $runtimeFiles -or $fixtureRepo -cne $runtimeRepo -or $fixtureId -eq 1477027955 -or
+            $null -eq $runtimeFiles -or $fixtureRepo -cne 'PSModule/Release-GHRepository-Test' -or $fixtureId -ne 1477027955 -or
             (-not $releaseOrTag -and $Path -cnotin $labelPaths)) {
             throw "Refusing DELETE outside the removable fixture release and tag paths: $Path"
         }

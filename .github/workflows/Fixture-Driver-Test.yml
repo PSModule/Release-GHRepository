@@ -7,12 +7,11 @@ permissions: {}
 
 jobs:
   FixtureDriver:
-    name: Verify historical fixture evidence
+    name: Verify the fixture driver
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
     steps:
       - name: Check out the repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -24,9 +23,3 @@ jobs:
         with:
           Path: tests
           Version: 6.1.0
-
-      - name: Verify real pull requests, release, and tag through read-only REST calls
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ./tests/Test-ReleaseFixtureEvidence.ps1

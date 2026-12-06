@@ -37,9 +37,9 @@ The runtime repository is infrastructure. It keeps one initialized default branc
 logic or release inventory between runs. The producer owns and installs all test files and scenario settings. It holds
 exclusive access through setup, scenario execution, evidence capture, and cleanup.
 
-After each verified batch, the runtime returns to the exact README-only init commit. No batch release, tag, label, or case
-branch remains. Cleanup must not erase unverified resources, change access policy, or rewrite pull request records. The
-historical fixture is outside this lifecycle. Candidate action changes and their scenarios are outside the published-action suite.
+After each verified batch, the existing fixture returns to the exact README-only init commit. No batch release, tag, label,
+or case branch remains. Cleanup must not erase unverified resources, change access policy, or rewrite pull request records.
+The one-time reset before the first run clears the old fixture inventory. Candidate changes are outside the published-action suite.
 
 ## Status of the static design
 
@@ -48,6 +48,6 @@ These items are different. Do not treat one as proof of another.
 | Item | Meaning | Status |
 | --- | --- | --- |
 | Fixture ownership | The producer installs scripts and settings for each batch. | No test files need to remain in the runtime between runs. |
-| One-time authorization | Restrict writes to the dedicated fixture. | Register and verify the [runtime infrastructure](Fixture-Test.md#register-the-infrastructure-once) before live validation. |
+| One-time authorization | Restrict writes to the existing fixture. | [Reset and register the fixture](Fixture-Test.md#reset-and-register-the-existing-fixture) before live validation. |
 | Published-action scenarios | Exercise v2.0.3 with real pull request events. | The suite tests an initial release and the eight current scenarios. |
 | Repeatable cleanup | Retain evidence. Reset only the verified batch resources under the same lock. | The [full lifecycle](Fixture-Test.md#run-the-full-fixture-lifecycle) requires a README-only init and an empty release/tag inventory. |

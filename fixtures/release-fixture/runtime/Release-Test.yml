@@ -9,15 +9,15 @@ permissions: {}
 
 # Serialize inventory reads with the legacy publication workflow.
 concurrency:
-  group: __FIXTURE_NAME__
+  group: Release-GHRepository-Test
   queue: max
 
 jobs:
   Prepare:
     name: Select the case and record the inventory
     if: >-
-      ${{ github.repository == '__FIXTURE_REPOSITORY__'
-      && github.repository_id == '__FIXTURE_REPO_ID__'
+      ${{ github.repository == 'PSModule/Release-GHRepository-Test'
+      && github.repository_id == '1477027955'
       && github.event.repository.default_branch == 'main'
       && github.event.pull_request.base.ref == 'main'
       && github.event.pull_request.state == 'open'
@@ -25,11 +25,11 @@ jobs:
       && github.event.pull_request.base.repo.id == github.event.repository.id
       && github.event.pull_request.head.repo.full_name == github.repository
       && github.event.pull_request.base.repo.full_name == github.repository
-      && github.event.pull_request.user.id == __FIXTURE_BOT_ID__
-      && github.event.pull_request.user.login == '__FIXTURE_BOT_LOGIN__'
+      && github.event.pull_request.user.id == 314722336
+      && github.event.pull_request.user.login == 'psmodule-s-shelly[bot]'
       && github.event.pull_request.user.type == 'Bot'
-      && github.event.sender.id == __FIXTURE_BOT_ID__
-      && github.event.sender.login == '__FIXTURE_BOT_LOGIN__'
+      && github.event.sender.id == 314722336
+      && github.event.sender.login == 'psmodule-s-shelly[bot]'
       && github.event.sender.type == 'Bot'
       && startsWith(github.event.pull_request.head.ref, 'release-fixture/') }}
     runs-on: ubuntu-24.04

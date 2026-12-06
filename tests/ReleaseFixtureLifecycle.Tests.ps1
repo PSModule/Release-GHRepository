@@ -16,7 +16,7 @@ Describe 'The producer-owned fixture lifecycle' {
     BeforeEach {
         $env:GITHUB_OUTPUT = Join-Path -Path $TestDrive -ChildPath 'output'
         $script:folder = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
-        $repo = 'PSModule/Release-GHRepository-Test-Runtime'
+        $repo = 'PSModule/Release-GHRepository-Test'
         $api = "/repos/$repo"
         $init = 'a' * 40
         $setup = 'b' * 40
@@ -27,23 +27,25 @@ Describe 'The producer-owned fixture lifecycle' {
         $stagedBlob = git hash-object --no-filters -- $file
         if ($LASTEXITCODE -ne 0) { throw 'Could not hash the simulated transient file.' }
         $state = @{
-            head = $init; run = '81'; capability = 'always'; bypass = 93; artifact = $false; caseRef = $null
-            immutable = $false
-            releases  = [System.Collections.Generic.List[object]]::new()
-            tags      = [System.Collections.Generic.List[object]]::new()
-            labels    = [System.Collections.Generic.List[object]]::new()
-            scenarios = [System.Collections.Generic.List[string]]::new()
-            writes    = [System.Collections.Generic.List[string]]::new()
-            cases     = @{}
+            head = $init; run = '81'; capability = 'always'; bypass = 4528702; artifact = $false; caseRef = $null
+            repoId      = 1477027955L
+            initParents = @()
+            oldRules    = $false
+            immutable   = $false
+            releases    = [System.Collections.Generic.List[object]]::new()
+            tags        = [System.Collections.Generic.List[object]]::new()
+            labels      = [System.Collections.Generic.List[object]]::new()
+            scenarios   = [System.Collections.Generic.List[string]]::new()
+            writes      = [System.Collections.Generic.List[string]]::new()
+            cases       = @{}
         }
         $state.labels.Add(@{ id = 1L; name = 'bug' })
         Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeContext {
             @{
-                repositoryId = 92L; appId = 93L; botId = 94L; botLogin = 'fixture-runtime[bot]'
                 init = $init; run = $state.run; attempt = '1'; artifact = "release-fixture-evidence-$($state.run)-1"
             }
         }
-        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeFiles {
+        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeFile {
             $files = [System.Collections.Generic.Dictionary[string, byte[]]]::new([StringComparer]::Ordinal)
             $files.Add('.github/workflows/Release-Test.yml', [Text.Encoding]::UTF8.GetBytes('the temporary fixture'))
             $files
@@ -52,9 +54,16 @@ Describe 'The producer-owned fixture lifecycle' {
             if ($Method -cin 'POST', 'PATCH', 'DELETE') { $state.writes.Add("$Method $Path") }
             $readmeEntry = @{ path = 'README.md'; sha = $readmeBlob; type = 'blob'; mode = '100644' }
             switch -Wildcard ($Path) {
-                $api { @{ id = 92L; full_name = $repo; default_branch = 'main'; fork = $false; allow_squash_merge = $true } }
+                $api {
+                    return @{ id = $state.repoId; full_name = $repo; default_branch = 'main'; fork = $false; allow_squash_merge = $true }
+                }
                 "$api/immutable-releases" { @{ enabled = $state.immutable } }
                 "$api/rules/branches/main" {
+                    if ($state.oldRules) {
+                        @{ type = 'non_fast_forward'; ruleset_id = 28567988 }
+                        @{ type = 'deletion'; ruleset_id = 28567988 }
+                        return
+                    }
                     @{ type = 'update'; ruleset_id = 95; parameters = @{ update_allows_fetch_and_merge = $false } }
                     @{ type = 'deletion'; ruleset_id = 95 }
                 }
@@ -83,13 +92,13 @@ Describe 'The producer-owned fixture lifecycle' {
                 "$api/pulls?state=closed&head=*" {
                     @{
                         state = 'closed'
-                        base  = @{ repo = @{ id = 92L; full_name = $repo }; ref = 'main' }
+                        base  = @{ repo = @{ id = 1477027955L; full_name = $repo }; ref = 'main' }
                         head  = @{
-                            repo = @{ id = 92L; full_name = $repo }
+                            repo = @{ id = 1477027955L; full_name = $repo }
                             ref  = $state.caseRef.ref.Replace('refs/heads/', '')
                             sha  = $state.caseRef.object.sha
                         }
-                        user  = @{ id = 94L; login = 'fixture-runtime[bot]'; type = 'Bot' }
+                        user  = @{ id = 314722336L; login = 'psmodule-s-shelly[bot]'; type = 'Bot' }
                     }
                 }
                 "$api/actions/runs?status=*" { @{ total_count = 0L; workflow_runs = @() } }
@@ -111,6 +120,9 @@ Describe 'The producer-owned fixture lifecycle' {
                         throw 'The setup did not preserve the init tree or stage only the expected file.'
                     }
                     @{ sha = 'e' * 40 }
+                }
+                "$api/git/commits/$init" {
+                    return @{ sha = $init; tree = @{ sha = 'd' * 40 }; parents = $state.initParents }
                 }
                 "$api/git/commits*" {
                     if ($Method -ceq 'POST' -and ($Body.parents -ne $init -or $Body.tree -cne ('e' * 40))) {
@@ -236,10 +248,33 @@ Describe 'The producer-owned fixture lifecycle' {
         $state.writes.Count | Should -Be 0
     }
 
+    It 'keeps the existing inventory intact when the inherited rules still block force pushes' {
+        $state.oldRules = $true
+        $state.releases.Add(@{ id = 469899766; tag_name = 'v0.0.1' })
+        { Invoke-ReleaseFixtureLifecycle -Stage Run -Directory $folder -Confirm:$false } |
+            Should -Throw -ExpectedMessage '*ruleset that restricts updates and deletion*'
+        $state.writes.Count | Should -Be 0
+        $state.releases[0].id | Should -Be 469899766
+    }
+
+    It 'rejects a replacement repository even if it has the same name' {
+        $state.repoId = 1477027956L
+        { Invoke-ReleaseFixtureLifecycle -Stage Run -Directory $folder -Confirm:$false } |
+            Should -Throw -ExpectedMessage '*repository identity*'
+        $state.writes.Count | Should -Be 0
+    }
+
+    It 'rejects a README-only starting commit that still has old history' {
+        $state.initParents = @(@{ sha = 'f' * 40 })
+        { Invoke-ReleaseFixtureLifecycle -Stage Run -Directory $folder -Confirm:$false } |
+            Should -Throw -ExpectedMessage '*root commit without the old history*'
+        $state.writes.Count | Should -Be 0
+    }
+
     It 'refuses to write when the runtime rule permits another actor' {
         $state.bypass = 15368
         { Invoke-ReleaseFixtureLifecycle -Stage Run -Directory $folder -Confirm:$false } |
-            Should -Throw -ExpectedMessage '*only runtime ruleset bypass actor*'
+            Should -Throw -ExpectedMessage '*only fixture ruleset bypass actor*'
         $state.writes.Count | Should -Be 0
     }
 

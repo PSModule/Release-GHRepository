@@ -1,6 +1,6 @@
 # Release fixture runtime
 
-`PSModule/Release-GHRepository-Test-Runtime` is test infrastructure for
+`PSModule/Release-GHRepository-Test` is test infrastructure for
 [`PSModule/Release-GHRepository`](https://github.com/PSModule/Release-GHRepository).
 
 Between test batches, `main` points to the initialized commit, which contains

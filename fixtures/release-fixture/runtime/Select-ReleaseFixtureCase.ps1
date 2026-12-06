@@ -12,10 +12,10 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-$repository = '__FIXTURE_REPOSITORY__'
-$repositoryId = [long] '__FIXTURE_REPO_ID__'
-$botId = [long] '__FIXTURE_BOT_ID__'
-$botLogin = '__FIXTURE_BOT_LOGIN__'
+$repository = 'PSModule/Release-GHRepository-Test'
+$repositoryId = 1477027955L
+$botId = 314722336L
+$botLogin = 'psmodule-s-shelly[bot]'
 if ($env:GITHUB_REPOSITORY -cne $repository -or $env:GITHUB_REPOSITORY_ID -cne [string] $repositoryId -or
     $env:GITHUB_EVENT_NAME -cne 'pull_request') {
     throw "This selector runs only for pull requests in [$repository]."

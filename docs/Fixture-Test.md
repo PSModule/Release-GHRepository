@@ -8,9 +8,9 @@ The one-shot comparison and the original candidate check are separate. Neither i
 
 ## Run the full fixture lifecycle
 
-Dispatch **Fixture Lifecycle** from producer `main` after you [register the infrastructure](#register-the-infrastructure-once).
-There are no run inputs. It tests published `v2.0.3`; it does not run a candidate pull request. One concurrency group
-holds the only runtime lock from setup through cleanup.
+Dispatch **Fixture Lifecycle** from producer `main` after you [reset and register the existing fixture](#reset-and-register-the-existing-fixture).
+There are no run inputs. It tests published `v2.0.3`; it does not run a candidate pull request. The producer workflows that
+write to the fixture share one concurrency group. The lifecycle holds that lock from setup through cleanup.
 
 1. **Set up.** Verify the registered repository and the App-only update rule. The exact init commit must contain only
    `README.md`, and there must be no releases, tags, case branches, open fixture cases, or test labels. The producer installs
@@ -25,24 +25,27 @@ The workflow attempts cleanup even if a test fails. It can remove a verified pre
 changes. An open case, unexpected resource, invalid evidence, or failed upload blocks cleanup. Keep the failed run's
 artifact and inspect the fixture before starting another run. A canceled or interrupted cleanup can leave a partial batch.
 
-### Register the infrastructure once
+### Reset and register the existing fixture
 
-`PSModule/Release-GHRepository-Test-Runtime` is the only lifecycle target. The historical fixture keeps its releases and evidence.
-Do not move or delete them to set up this runtime.
+Use `PSModule/Release-GHRepository-Test` (repository ID `1477027955`). Do not create, delete, or rename a repository.
+The one-time reset discards the old release inventory and branch history. It is separate from routine batch cleanup.
+The lifecycle refuses to start with the old inventory, including the old `v0.0.1` release and tag.
 
-1. Provision the dedicated repository with squash merges and Actions enabled. Do not enable immutable releases.
-   Initialize `main` with the exact bytes of [`fixtures/release-fixture/runtime/README.md`](../fixtures/release-fixture/runtime/README.md),
-   and no other files.
-2. Install a dedicated GitHub App on this repository only. Grant it `Contents`, `Workflows`, and `Pull requests` write access,
-   and `Actions`, `Checks`, and `Administration` read access. Do not expand Shelly's installation. Give the fixture no producer credentials.
-3. Protect the exact `refs/heads/main` ref with one active repository ruleset that restricts updates and deletion. Set the App as its sole
-   **Always** bypass actor. The producer App needs this for setup, squash merges, and reset. Do not apply any overlapping
-   branch policy to this fixture. Keep organizational and historical fixture protections unchanged.
-4. In the producer's `release-fixture-runtime` Actions environment, allow only `main`. Set `RELEASE_FIXTURE_RUNTIME_ID`,
-   `RELEASE_FIXTURE_INIT` (the init commit SHA), `RELEASE_FIXTURE_APP_ID`, `RELEASE_FIXTURE_BOT_ID`, and
-   `RELEASE_FIXTURE_APP_CLIENT_ID`. Save the App key as `RELEASE_FIXTURE_APP_PRIVATE_KEY`.
-   If GitHub hides the bypass list from the installation, provide a fixture-scoped `RELEASE_FIXTURE_RULES_TOKEN` that can
-   read that list. The workflow uses it only to read the rule. It refuses to run if it cannot verify the App-only policy.
+1. Pause other fixture writers. Close the old open pull requests and wait for the fixture runs to finish. Keep Actions
+   and squash merges enabled. Do not enable immutable releases.
+2. Have a PSModule administrator authorize the cutover on this fixture only. Its inherited rules block force pushes.
+   Use an authorized reset to move `main` to a new initial commit with no parents. The commit must contain only the exact bytes
+   of [`fixtures/release-fixture/runtime/README.md`](../fixtures/release-fixture/runtime/README.md). Do not remove the old releases,
+   tags, or other branches until the admin has verified the replacement ref. Confirm only `main` remains and the release and
+   tag inventories are empty. GitHub pull request records are not deleted.
+3. Keep `refs/heads/main` protected by one active repository ruleset that restricts updates and deletion. Set Shelly
+   (App ID `4528702`) as its sole **Always** bypass actor. Do not change protections for other repositories. Do not keep an
+   overlapping rule on fixture `main` or allow the tested action to bypass the rule.
+4. Approve `Workflows: write` and `Actions`, `Checks`, and `Administration: read` for Shelly. These are App-level grants.
+   The workflow reuses `SHELLY_CLIENT_ID` and `SHELLY_PRIVATE_KEY` and scopes each token to the fixture.
+   In the producer's `release-fixture-runtime` Actions environment, allow only `main` and set `RELEASE_FIXTURE_INIT`
+   to the init commit SHA. If the App cannot read the bypass list, provide a fixture-scoped `RELEASE_FIXTURE_RULES_TOKEN`
+   that can read that list. The workflow uses it only to read the rule and refuses to run if the check fails.
 5. After the producer change lands, run **Fixture Lifecycle** twice. Use the retained evidence and the final inventory to
    confirm both runs started and ended at the same README-only commit. No workflow files need a separate deployment.
 
@@ -52,7 +55,9 @@ Open release code pull requests in `PSModule/Release-GHRepository` against `main
 repository or from a fork. The **Fixture Candidate Request** workflow starts when a pull request changes `action.yml`
 or `src/`. It runs when the pull request opens, reopens, or gets a new head commit.
 
-This route uses the historical fixture repository. It is not part of the published-action lifecycle.
+This is the old route for the pre-reset fixture. To enable it before the cutover, set the producer Actions variable
+`RELEASE_FIXTURE_PR_TESTS` to `true`. Leave it disabled for the README-only lifecycle. The rest of this guide records the
+pre-reset procedures; they are not prerequisites for the new suite.
 
 The request workflow does not use credentials, check out code, or send artifacts. **Fixture Test** runs from the
 trusted producer workflow commit. It uses GitHub's request metadata and checks the pull request through the API. If the
@@ -348,18 +353,5 @@ the exact reset, case ref deletion, and stale leases. They do not exercise GitHu
 Invoke-Pester -Path .\tests
 ```
 
-## Check historical evidence without writing to the fixture
-
-[Fixture Driver Test](../.github/workflows/Fixture-Driver-Test.yml) reads the real GitHub API on producer pull requests.
-It checks the retained `v0.0.1` release, tag target, and bot report from fixture PR 8. It also checks that the driver rejects
-fixture PR 6, which GitHub closed without merging. The check permits newer releases and does not require fixture `main` to
-stay at the historical squash. Set `GH_TOKEN` to a token with read access to the fixture. Run this command from
-the repository root with PowerShell 7.4 or later:
-
-```powershell
-.\tests\Test-ReleaseFixtureEvidence.ps1
-```
-
-This check does not write to the fixture or run a new release. The fixture keeps non-mocked Pester checks for case selection
-and inventory validation. These checks do not prove release behavior. Only a new run of the selected fixture case verifies
-that behavior for the selected action SHA.
+[Fixture Driver Test](../.github/workflows/Fixture-Driver-Test.yml) runs the local tests on producer pull requests.
+It does not depend on releases, tags, or pull requests left in the fixture. Only a live lifecycle run verifies the GitHub integration.
