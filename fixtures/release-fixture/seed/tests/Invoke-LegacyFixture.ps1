@@ -8,7 +8,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'ReleaseInventory.psm1')
-Import-Module (Join-Path $PSScriptRoot 'FixtureEvent.psm1')
 Import-Module (Join-Path $PSScriptRoot 'LegacyCase.psm1')
 
 if ($env:GITHUB_REPOSITORY -cne 'PSModule/Release-GHRepository-Test' -or $env:GITHUB_REPOSITORY_ID -ne '1477027955' -or
@@ -62,15 +61,13 @@ function Get-ReleaseInventory {
     }
 }
 
-function Get-DefaultBranchSha {
+function Get-MainSha {
     <#
     .SYNOPSIS
-    Reads the current commit of the event's default branch in the fixed fixture.
+    Reads the current main commit in the fixed fixture.
     #>
-    $sha = gh api "repos/$repository/git/ref/heads/$defaultBranch" --jq .object.sha
-    if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '\A[0-9a-f]{40}\z') {
-        throw "Could not read the default branch [$defaultBranch]."
-    }
+    $sha = gh api "repos/$repository/git/ref/heads/main" --jq .object.sha
+    if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Could not read main.' }
     $sha
 }
 
@@ -114,10 +111,9 @@ function Get-LegacyPublishStepLog {
 }
 
 $eventPayload = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
-$defaultBranch = Get-FixtureEventBranch -EventPayload $eventPayload -EventName pull_request
 $pullRequest = $eventPayload.pull_request
 $isPrerelease = $eventPayload.action -ceq 'labeled'
-$expectedDefaultBranchSha = if ($isPrerelease) { $pullRequest.base.sha } else { $env:FIXTURE_SOURCE }
+$expectedMain = $isPrerelease ? $pullRequest.base.sha : $env:FIXTURE_SOURCE
 
 function Assert-OpenPrereleaseHead {
     <#
@@ -129,7 +125,7 @@ function Assert-OpenPrereleaseHead {
     $labels = @($pull.labels | ForEach-Object { $_.name })
     if ($pull.number -ne $pullRequest.number -or $pull.state -cne 'open' -or $pull.merged -ne $false -or
         $pull.head.ref -cne $pullRequest.head.ref -or $pull.head.sha -cne $env:FIXTURE_SOURCE -or
-        $pull.base.ref -cne $defaultBranch -or $pull.base.sha -cne $expectedDefaultBranchSha -or
+        $pull.base.ref -cne 'main' -or $pull.base.sha -cne $expectedMain -or
         $pull.head.repo.id -ne 1477027955 -or $pull.base.repo.id -ne 1477027955 -or
         $labels.Count -ne 1 -or $labels[0] -cne 'prerelease') {
         throw 'The open prerelease pull request no longer matches its head, base, and label.'
@@ -180,15 +176,8 @@ if ($Stage -cin 'Gate', 'Recheck') {
         $latestTag = gh api "repos/$repository/releases/latest" --jq .tag_name
         if ($LASTEXITCODE -ne 0) { throw 'Could not read the latest release.' }
     }
-    $tagParams = @{
-        DefaultBranchSha = Get-DefaultBranchSha
-        Source           = $expectedDefaultBranchSha
-        Inventory        = $inventory
-        LatestTag        = $latestTag
-        Scenario         = $env:FIXTURE_SCENARIO
-        CaseId           = $env:FIXTURE_CASE_ID
-    }
-    $expectedTag = Get-LegacyExpectedTag @tagParams
+    $expectedTag = Get-LegacyExpectedTag -MainSha (Get-MainSha) -Source $expectedMain -Inventory $inventory -LatestTag $latestTag `
+        -Scenario $env:FIXTURE_SCENARIO -CaseId $env:FIXTURE_CASE_ID
     $before = Get-ReleaseInventoryFingerprint -Inventory $inventory
     if ($Stage -ceq 'Recheck') {
         if ($env:FIXTURE_BEFORE -cnotmatch '\A[A-F0-9]{64}\z' -or $before -cne $env:FIXTURE_BEFORE -or
@@ -240,7 +229,7 @@ try {
     if ($env:FIXTURE_PUBLISH_JOB -cne 'success' -or $report.publish -cne $expectedOutcome) {
         throw "Expected the action step to report [$expectedOutcome] in a successful publishing job, not [$($report.publish)]."
     }
-    if ((Get-DefaultBranchSha) -cne $expectedDefaultBranchSha) { throw 'The default branch moved during the run.' }
+    if ((Get-MainSha) -cne $expectedMain) { throw 'Main moved during the run.' }
 
     $after = Get-ReleaseInventory
     $tag = $env:FIXTURE_EXPECTED_TAG

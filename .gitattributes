@@ -16,3 +16,4 @@
 
 # Fixture seed files must keep the exact bytes of the fixture blobs.
 fixtures/release-fixture/seed/** -text -whitespace
+fixtures/release-fixture/runtime/** -text -whitespace

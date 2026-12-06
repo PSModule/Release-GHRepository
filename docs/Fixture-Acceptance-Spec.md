@@ -33,15 +33,13 @@ One commit on a pull request must be enough to start verification. No person tak
 
 ## Design decision
 
-The lifecycle uses the fixed repository `PSModule/Release-GHRepository-Test`. Its resettable default branch starts at a protected
-init commit that matches the producer-owned seed. The harness checks the repository, protected refs, init contents, and inventory
-before it writes. After each batch, it retains verified evidence, removes only batch release/tag pairs, and restores the runtime
-ref to that exact init commit. It also removes any remaining verified case refs from the batch. It retains historical `v0.0.1`
-and approved rollout evidence. It does not rewrite fixture `main` or pull request history. The published-action lifecycle
-does not accept candidate pull requests.
-Each removable pair needs an exact release ID, tag name, tested commit, and verified case report.
-A fresh or template repository, several fixtures, or several repositories remain possible later. Any design must meet
-requirements 1 to 8.
+The runtime repository is infrastructure. It keeps one initialized default branch with an explanatory README and no test
+logic or release inventory between runs. The producer owns and installs all test files and scenario settings. It holds
+exclusive access through setup, scenario execution, evidence capture, and cleanup.
+
+After each verified batch, the runtime returns to the exact README-only init commit. No batch release, tag, label, or case
+branch remains. Cleanup must not erase unverified resources, change access policy, or rewrite pull request records. The
+historical fixture is outside this lifecycle. Candidate action changes and their scenarios are outside the published-action suite.
 
 ## Status of the static design
 
@@ -49,9 +47,7 @@ These items are different. Do not treat one as proof of another.
 
 | Item | Meaning | Status |
 | --- | --- | --- |
-| Seed ownership | This repository holds the versioned trusted fixture files in `fixtures/release-fixture/seed`. The write path fails if fixture `main` differs from them. | Implemented as a preflight. It checks the seed. It does not copy the seed to the fixture. |
-| One-time authorization | Protect the fixture branch while allowing Shelly to bypass review only on fixture pull requests. | The [fixture rulesets](Fixture-Test.md#fixture-authorization) are active. Fixture PR 8 verified the legacy squash and release. |
-| Automatic candidate check | A producer code change requests a case for its exact pull request head. | The existing route applies only before runtime cutover. It is outside the published-action lifecycle. |
-| Published legacy scenarios | Exercise the v2.0.3 caller contract with real pull request events. | The initial eight cases passed. The [legacy lane](Fixture-Test.md#test-documented-v203-behavior) runs one selected case per dispatch against an existing stable release. |
-| Guarded batch cleanup | Remove only the verified batch's releases and tags after saving evidence. Preserve the approved inventory. | The lifecycle uploads evidence before teardown. The original matrix is outside its delete scope. Live apply is not verified. |
-| Automatic repeatable matrix | One producer run checks setup, runs the published-action matrix, and restores init under one lock. | The [full lifecycle](Fixture-Test.md#run-the-full-fixture-lifecycle) stops on unverified changes rather than overwriting them. |
+| Fixture ownership | The producer installs scripts and settings for each batch. | No test files need to remain in the runtime between runs. |
+| One-time authorization | Restrict writes to the dedicated fixture. | Register and verify the [runtime infrastructure](Fixture-Test.md#register-the-infrastructure-once) before live validation. |
+| Published-action scenarios | Exercise v2.0.3 with real pull request events. | The suite tests an initial release and the eight current scenarios. |
+| Repeatable cleanup | Retain evidence. Reset only the verified batch resources under the same lock. | The [full lifecycle](Fixture-Test.md#run-the-full-fixture-lifecycle) requires a README-only init and an empty release/tag inventory. |

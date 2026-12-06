@@ -18,17 +18,13 @@ function Get-ReleaseFixtureCase {
         [string] $Source,
 
         [Parameter(Mandatory)]
-        [ValidateSet('main', 'release-fixture-runtime', IgnoreCase = $false)]
-        [string] $DefaultBranch,
-
-        [Parameter(Mandatory)]
         [AllowEmptyCollection()]
         [System.Collections.IDictionary[]] $PullRequests
     )
 
     $associated = @(
         $PullRequests | Where-Object {
-            $_.base.ref -ceq $DefaultBranch -and $_.base.repo.id -eq 1477027955 -and $_.head.repo.id -eq 1477027955 -and
+            $_.base.ref -ceq 'main' -and $_.base.repo.id -eq 1477027955 -and $_.head.repo.id -eq 1477027955 -and
             ($EventName -ceq 'pull_request' -or ($_.merged_at -and $_.merge_commit_sha -ceq $Source))
         }
     )

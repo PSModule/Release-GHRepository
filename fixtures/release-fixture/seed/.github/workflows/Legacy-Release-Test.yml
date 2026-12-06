@@ -2,7 +2,7 @@ name: Legacy release integration
 
 on:
   pull_request:
-    branches: [main, release-fixture-runtime]
+    branches: [main]
     types: [closed, labeled]
 
 permissions: {}
@@ -17,8 +17,7 @@ jobs:
     if: >-
       ${{ github.repository == 'PSModule/Release-GHRepository-Test'
       && github.repository_id == '1477027955'
-      && github.event_name == 'pull_request'
-      && github.event.pull_request.base.ref == github.event.repository.default_branch
+      && github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'
       && ((github.event.action == 'closed' && github.event.pull_request.merged == true)
         || (github.event.action == 'labeled' && github.event.pull_request.state == 'open'
           && github.event.label.name == 'prerelease'))
@@ -88,7 +87,7 @@ jobs:
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha=$sha"
 
   Gate:
-    name: Check the default branch and calculate the expected tag
+    name: Require current main and calculate the expected tag
     needs: [Select, CI]
     if: ${{ needs.Select.outputs.caseId != '' && needs.CI.outputs.testedSha == needs.Select.outputs.source }}
     runs-on: ubuntu-24.04
@@ -106,7 +105,7 @@ jobs:
           ref: ${{ needs.Select.outputs.source }}
           persist-credentials: false
 
-      - name: Check the default branch and calculate the expected tag
+      - name: Check main and calculate the expected tag
         id: gate
         shell: pwsh
         env:
@@ -135,7 +134,7 @@ jobs:
           ref: ${{ needs.Select.outputs.source }}
           persist-credentials: true
 
-      - name: Check the default branch and the expected tag again
+      - name: Check main and the expected tag again
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

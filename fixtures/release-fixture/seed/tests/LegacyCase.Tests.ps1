@@ -15,7 +15,6 @@ Describe 'Legacy fixture case' {
             RepositoryId = 1477027955
             EventPayload = @{
                 action       = 'closed'
-                repository   = @{ default_branch = 'main' }
                 pull_request = @{
                     number           = 3
                     merged           = $true
@@ -37,13 +36,7 @@ Describe 'Legacy fixture case' {
         }
     }
 
-    It 'accepts the verified one-step squash on the <Branch> default branch' -ForEach @(
-        @{ Branch = 'main' }
-        @{ Branch = 'release-fixture-runtime' }
-    ) {
-        $arguments.EventPayload.repository.default_branch = $Branch
-        $arguments.EventPayload.pull_request.base.ref = $Branch
-
+    It 'accepts the verified one-step squash for the pinned candidate' {
         $case = Get-LegacyFixtureCase @arguments
 
         $case.Id | Should -BeExactly '123-1'
@@ -53,13 +46,8 @@ Describe 'Legacy fixture case' {
         $case.Scenario | Should -BeExactly 'one-step'
     }
 
-    It 'selects a labeled open prerelease at its exact one-file head on the <Branch> default branch' -ForEach @(
-        @{ Branch = 'main' }
-        @{ Branch = 'release-fixture-runtime' }
-    ) {
-        $arguments.EventPayload.repository.default_branch = $Branch
+    It 'selects a labeled open prerelease at its exact one-file head' {
         $pull = $arguments.EventPayload.pull_request
-        $pull.base.ref = $Branch
         $pull.merged = $false
         $pull.state = 'open'
         $pull.labels = @(@{ name = 'prerelease' })
@@ -96,14 +84,7 @@ Describe 'Legacy fixture case' {
         @{ Name = 'an unmerged pull request'; Change = { $arguments.EventPayload.pull_request.merged = $false } }
         @{ Name = 'a fork'; Change = { $arguments.EventPayload.pull_request.head.repo.id = 5 } }
         @{ Name = 'a head repo with another name'; Change = { $arguments.EventPayload.pull_request.head.repo.full_name = 'x/y' } }
-        @{ Name = 'a nondefault runtime base'; Change = { $arguments.EventPayload.pull_request.base.ref = 'release-fixture-runtime' } }
-        @{ Name = 'a historical main base'; Change = { $arguments.EventPayload.repository.default_branch = 'release-fixture-runtime' } }
-        @{ Name = 'missing default branch metadata'; Change = { $arguments.EventPayload.repository.Remove('default_branch') } }
-        @{ Name = 'an unsupported default branch'; Change = {
-                $arguments.EventPayload.repository.default_branch = 'dev'
-                $arguments.EventPayload.pull_request.base.ref = 'dev'
-            }
-        }
+        @{ Name = 'a base other than main'; Change = { $arguments.EventPayload.pull_request.base.ref = 'dev' } }
         @{ Name = 'another author'; Change = { $arguments.EventPayload.pull_request.user.id = 42 } }
         @{ Name = 'an ordinary branch'; Change = { $arguments.EventPayload.pull_request.head.ref = 'feature/x' } }
         @{ Name = 'a non-numeric run ID'; Change = { $arguments.EventPayload.pull_request.head.ref = 'release-fixture/abc-1' } }
@@ -239,7 +220,7 @@ Describe 'Legacy workflow contract' {
         ([regex]::Matches($workflow, "needs\.Select\.outputs\.caseId != ''")).Count | Should -BeGreaterOrEqual 3
     }
 
-    It 'guards on this repository and a merged Shelly case' {
+    It 'guards on this repository, a merged Shelly case, and main' {
         foreach ($guard in "github.repository == 'PSModule/Release-GHRepository-Test'",
             "github.repository_id == '1477027955'",
             "github.event.action == 'closed'", 'github.event.pull_request.merged == true',

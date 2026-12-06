@@ -1,5 +1,3 @@
-Import-Module (Join-Path $PSScriptRoot 'FixtureEvent.psm1')
-
 $script:Repository = 'PSModule/Release-GHRepository-Test'
 $script:RepositoryId = 1477027955
 $script:LegacyCandidate = '750abed0ecab02394554b610dc3aa191e75e3248'
@@ -41,13 +39,13 @@ function Get-LegacyFixtureCase {
     if ($Repository -cne $script:Repository -or $RepositoryId -ne $script:RepositoryId) {
         throw "Only [$script:Repository] can publish a legacy fixture."
     }
-    $null = Get-FixtureEventBranch -EventPayload $EventPayload -EventName pull_request
     $pullRequest = $EventPayload.pull_request
     $isPrerelease = $EventPayload.action -ceq 'labeled'
     if ($pullRequest -isnot [System.Collections.IDictionary] -or $pullRequest.merged -isnot [bool] -or
+        $pullRequest.base.ref -cne 'main' -or
         ($isPrerelease -and ($pullRequest.merged -or $pullRequest.state -cne 'open' -or $EventPayload.label.name -cne 'prerelease')) -or
         (-not $isPrerelease -and ($EventPayload.action -cne 'closed' -or -not $pullRequest.merged))) {
-        throw 'The legacy fixture requires a merged pull request or an open pull request labeled prerelease.'
+        throw 'The legacy fixture requires a merged pull request to main or an open pull request labeled prerelease.'
     }
     if ($RepositoryId -le 0 -or $pullRequest.base.repo.id -ne $RepositoryId -or $pullRequest.head.repo.id -ne $RepositoryId -or
         $pullRequest.base.repo.full_name -cne $Repository -or $pullRequest.head.repo.full_name -cne $Repository) {
@@ -136,7 +134,7 @@ function Test-LegacyCase {
 function Get-LegacyExpectedTag {
     <#
     .SYNOPSIS
-    Checks the default branch and calculates the expected tag independently of the action.
+    Checks main and calculates the expected tag independently of the action.
 
     .DESCRIPTION
     Use GitHub's latest stable release, not any version reported by the action. A no-write case returns
@@ -146,8 +144,7 @@ function Get-LegacyExpectedTag {
     [OutputType([string])]
     param(
         [Parameter(Mandatory)]
-        [Alias('MainSha')]
-        [string] $DefaultBranchSha,
+        [string] $MainSha,
 
         [Parameter(Mandatory)]
         [string] $Source,
@@ -165,9 +162,7 @@ function Get-LegacyExpectedTag {
         [string] $CaseId
     )
 
-    if ($DefaultBranchSha -cne $Source) {
-        throw "The default branch moved from [$Source] to [$DefaultBranchSha]. Do not publish."
-    }
+    if ($MainSha -cne $Source) { throw "Main moved from [$Source] to [$MainSha]. Do not publish." }
 
     if ($LatestTag -ceq '') {
         if ($Scenario -cne 'one-step') { throw "Scenario [$Scenario] requires an existing stable release." }

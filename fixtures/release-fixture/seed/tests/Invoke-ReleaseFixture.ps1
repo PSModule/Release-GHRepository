@@ -8,7 +8,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'ReleaseInventory.psm1')
-Import-Module (Join-Path $PSScriptRoot 'FixtureEvent.psm1')
 
 if ($env:GITHUB_REPOSITORY -cne 'PSModule/Release-GHRepository-Test' -or $env:GITHUB_REPOSITORY_ID -ne '1477027955' -or
     $env:GITHUB_EVENT_NAME -cnotin @('pull_request', 'push') -or
@@ -57,23 +56,19 @@ function Get-ReleaseInventory {
 
 $isPush = $env:GITHUB_EVENT_NAME -ceq 'push'
 $eventPayload = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
-$defaultBranch = Get-FixtureEventBranch -EventPayload $eventPayload -EventName $env:GITHUB_EVENT_NAME -Source $env:GITHUB_SHA
 
 if ($Stage -ceq 'Prepare') {
     Import-Module (Join-Path $PSScriptRoot 'ReleaseCase.psm1')
     $pullRequests = if ($isPush) {
+        if ($eventPayload.ref -cne 'refs/heads/main' -or $eventPayload.after -cne $env:GITHUB_SHA -or $eventPayload.deleted) {
+            throw 'The push must identify an exact fixture commit on main.'
+        }
         Get-GitHubCollection -Resource "repos/$env:GITHUB_REPOSITORY/commits/$env:GITHUB_SHA/pulls"
     } else {
         $eventPayload.pull_request
     }
-    $caseParams = @{
-        Path          = $PSScriptRoot
-        EventName     = $env:GITHUB_EVENT_NAME
-        Source        = $env:GITHUB_SHA
-        DefaultBranch = $defaultBranch
-        PullRequests  = @($pullRequests | Where-Object { $_ })
-    }
-    $case = Get-ReleaseFixtureCase @caseParams
+    $case = Get-ReleaseFixtureCase -Path $PSScriptRoot -EventName $env:GITHUB_EVENT_NAME -Source $env:GITHUB_SHA `
+        -PullRequests @($pullRequests | Where-Object { $_ })
     if (-not $case) {
         Write-Information 'No active release case. Run only the fixture tests.' -InformationAction Continue
         return

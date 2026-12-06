@@ -1,0 +1,83 @@
+name: Release integration
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, labeled]
+
+permissions: {}
+
+# Serialize inventory reads with the legacy publication workflow.
+concurrency:
+  group: __FIXTURE_NAME__
+  queue: max
+
+jobs:
+  Prepare:
+    name: Select the case and record the inventory
+    if: >-
+      ${{ github.repository == '__FIXTURE_REPOSITORY__'
+      && github.repository_id == '__FIXTURE_REPO_ID__'
+      && github.event.repository.default_branch == 'main'
+      && github.event.pull_request.base.ref == 'main'
+      && github.event.pull_request.state == 'open'
+      && github.event.pull_request.head.repo.id == github.event.repository.id
+      && github.event.pull_request.base.repo.id == github.event.repository.id
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.repo.full_name == github.repository
+      && github.event.pull_request.user.id == __FIXTURE_BOT_ID__
+      && github.event.pull_request.user.login == '__FIXTURE_BOT_LOGIN__'
+      && github.event.pull_request.user.type == 'Bot'
+      && github.event.sender.id == __FIXTURE_BOT_ID__
+      && github.event.sender.login == '__FIXTURE_BOT_LOGIN__'
+      && github.event.sender.type == 'Bot'
+      && startsWith(github.event.pull_request.head.ref, 'release-fixture/') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      caseId: ${{ steps.fixture.outputs.caseId }}
+      head: ${{ steps.fixture.outputs.head }}
+      before: ${{ steps.fixture.outputs.before }}
+    steps:
+      - name: Check out the trusted base
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Select the case and record the inventory at the pull request head
+        id: fixture
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tests/Select-ReleaseFixtureCase.ps1
+
+  CI:
+    name: Test the exact commit
+    needs: Prepare
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the verified pull request head
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ needs.Prepare.outputs.head }}
+          persist-credentials: false
+
+      - name: Verify the checked-out SHA
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -cne $env:EXPECTED_HEAD) {
+            throw 'The checkout does not match the pull request head.'
+          }
+
+      - name: Run the legacy case and inventory tests
+        uses: PSModule/Invoke-Pester@4ff33199141fdf22568990b6107fe3148ae93a1c  # v5.1.0
+        with:
+          Path: tests
+          Version: 6.1.0

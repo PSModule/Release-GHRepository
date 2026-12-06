@@ -4,8 +4,7 @@
 BeforeAll {
     $root = Split-Path -Path $PSScriptRoot -Parent
     Import-Module -Name (Join-Path -Path $root -ChildPath '.github' -AdditionalChildPath 'scripts', 'ReleaseFixture.psm1') -Force
-    $script:base = 'a' * 40
-    $script:tested = 'c' * 40
+    $script:readme = Join-Path -Path $root -ChildPath 'fixtures' -AdditionalChildPath 'release-fixture', 'runtime', 'README.md'
     $script:originalOutput = $env:GITHUB_OUTPUT
 }
 
@@ -13,179 +12,284 @@ AfterAll {
     $env:GITHUB_OUTPUT = $script:originalOutput
 }
 
-Describe 'The hosted fixture lifecycle' {
+Describe 'The producer-owned fixture lifecycle' {
     BeforeEach {
-        $script:folder = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
         $env:GITHUB_OUTPUT = Join-Path -Path $TestDrive -ChildPath 'output'
-        $state = @{ head = $script:base; events = [System.Collections.Generic.List[string]]::new() }
-        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeContext {
-            @{ run = '100'; attempt = '1'; artifact = 'release-fixture-evidence-100-1' }
+        $script:folder = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $repo = 'PSModule/Release-GHRepository-Test-Runtime'
+        $api = "/repos/$repo"
+        $init = 'a' * 40
+        $setup = 'b' * 40
+        $readmeBlob = git hash-object --no-filters -- $script:readme
+        if ($LASTEXITCODE -ne 0) { throw 'Could not hash the runtime README.' }
+        $file = Join-Path -Path $TestDrive -ChildPath 'fixture-content'
+        [IO.File]::WriteAllText($file, 'the temporary fixture')
+        $stagedBlob = git hash-object --no-filters -- $file
+        if ($LASTEXITCODE -ne 0) { throw 'Could not hash the simulated transient file.' }
+        $state = @{
+            head = $init; run = '81'; capability = 'always'; bypass = 93; artifact = $false; caseRef = $null
+            immutable = $false
+            releases  = [System.Collections.Generic.List[object]]::new()
+            tags      = [System.Collections.Generic.List[object]]::new()
+            labels    = [System.Collections.Generic.List[object]]::new()
+            scenarios = [System.Collections.Generic.List[string]]::new()
+            writes    = [System.Collections.Generic.List[string]]::new()
+            cases     = @{}
         }
-        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeInit { $script:base }
-        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureMain { $state.head }
-        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureCleanupInventory { $state.events.Add('Inventory') }
-        Mock -ModuleName ReleaseFixture -CommandName Assert-ReleaseFixtureCleanupIdle {}
-        Mock -ModuleName ReleaseFixture -CommandName Wait-ReleaseFixtureIdle {}
-        Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureRequest {
-            if ($Path -like '*/labels/*') { return @{ name = [uri]::UnescapeDataString(($Path -split '/')[-1]) } }
-            if ($Path -like '*/releases/latest') { return @{ id = 469899766; tag_name = 'v0.0.1' } }
-            if ($Path -like '*/releases') { return @{ id = 469899766; tag_name = 'v0.0.1' } }
-            if ($Path -like '*/compare/*') { return @{ status = 'ahead'; merge_base_commit = @{ sha = '85c5a611586dfaba8d646de475db82468b952048' } } }
-            if ($Path -like '*/check-runs?per_page=1') { return @{ check_runs = @() } }
-            if ($Path -like '*/actions/artifacts/*') {
-                return @{ id = 24; name = 'release-fixture-evidence-100-1'; expired = $false; workflow_run = @{ id = 100 } }
+        $state.labels.Add(@{ id = 1L; name = 'bug' })
+        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeContext {
+            @{
+                repositoryId = 92L; appId = 93L; botId = 94L; botLogin = 'fixture-runtime[bot]'
+                init = $init; run = $state.run; attempt = '1'; artifact = "release-fixture-evidence-$($state.run)-1"
             }
-            throw "Unexpected request: $Method $Path"
+        }
+        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeFiles {
+            $files = [System.Collections.Generic.Dictionary[string, byte[]]]::new([StringComparer]::Ordinal)
+            $files.Add('.github/workflows/Release-Test.yml', [Text.Encoding]::UTF8.GetBytes('the temporary fixture'))
+            $files
+        }
+        Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureRequest {
+            if ($Method -cin 'POST', 'PATCH', 'DELETE') { $state.writes.Add("$Method $Path") }
+            $readmeEntry = @{ path = 'README.md'; sha = $readmeBlob; type = 'blob'; mode = '100644' }
+            switch -Wildcard ($Path) {
+                $api { @{ id = 92L; full_name = $repo; default_branch = 'main'; fork = $false; allow_squash_merge = $true } }
+                "$api/immutable-releases" { @{ enabled = $state.immutable } }
+                "$api/rules/branches/main" {
+                    @{ type = 'update'; ruleset_id = 95; parameters = @{ update_allows_fetch_and_merge = $false } }
+                    @{ type = 'deletion'; ruleset_id = 95 }
+                }
+                "$api/rulesets/95" {
+                    @{
+                        id = 95; source_type = 'Repository'; source = $repo; enforcement = 'active'
+                        current_user_can_bypass = $state.capability
+                        conditions              = @{ ref_name = @{ include = @('refs/heads/main'); exclude = @() } }
+                        bypass_actors           = @(@{ actor_type = 'Integration'; actor_id = $state.bypass; bypass_mode = 'always' })
+                    }
+                }
+                "$api/git/ref/heads/main" { @{ ref = 'refs/heads/main'; object = @{ sha = $state.head; type = 'commit' } } }
+                "$api/git/refs/heads/main" {
+                    if ($Method -cne 'PATCH' -or $Body.sha -cne $setup -or $Body.force -or $state.head -cne $init) {
+                        throw 'Setup attempted to move an unapproved ref or head.'
+                    }
+                    $state.head = $setup
+                    @{ ref = 'refs/heads/main'; object = @{ sha = $setup; type = 'commit' } }
+                }
+                "$api/git/matching-refs/heads/" {
+                    @{ ref = 'refs/heads/main'; object = @{ type = 'commit'; sha = $state.head } }
+                    if ($state.caseRef) { $state.caseRef }
+                }
+                "$api/git/matching-refs/heads/release-fixture/" { if ($state.caseRef) { $state.caseRef } }
+                "$api/pulls?state=open" {}
+                "$api/pulls?state=closed&head=*" {
+                    @{
+                        state = 'closed'
+                        base  = @{ repo = @{ id = 92L; full_name = $repo }; ref = 'main' }
+                        head  = @{
+                            repo = @{ id = 92L; full_name = $repo }
+                            ref  = $state.caseRef.ref.Replace('refs/heads/', '')
+                            sha  = $state.caseRef.object.sha
+                        }
+                        user  = @{ id = 94L; login = 'fixture-runtime[bot]'; type = 'Bot' }
+                    }
+                }
+                "$api/actions/runs?status=*" { @{ total_count = 0L; workflow_runs = @() } }
+                "$api/git/trees/${init}?recursive=1" { return @{ sha = 'd' * 40; truncated = $false; tree = @($readmeEntry) } }
+                "$api/git/trees/*?recursive=1" {
+                    @{
+                        sha = 'e' * 40; truncated = $false
+                        tree = @($readmeEntry, @{ path = '.github/workflows/Release-Test.yml'; sha = $stagedBlob; type = 'blob'; mode = '100644' })
+                    }
+                }
+                "$api/git/blobs" {
+                    if ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Body.content)) -cne 'the temporary fixture') {
+                        throw 'The installer attempted to overwrite the README or did not stage the owned test file.'
+                    }
+                    @{ sha = $stagedBlob }
+                }
+                "$api/git/trees" {
+                    if ($Body.base_tree -cne ('d' * 40) -or $Body.tree.path -cne '.github/workflows/Release-Test.yml') {
+                        throw 'The setup did not preserve the init tree or stage only the expected file.'
+                    }
+                    @{ sha = 'e' * 40 }
+                }
+                "$api/git/commits*" {
+                    if ($Method -ceq 'POST' -and ($Body.parents -ne $init -or $Body.tree -cne ('e' * 40))) {
+                        throw 'The installer did not use the approved parent and tree.'
+                    }
+                    @{ sha = $setup; tree = @{ sha = 'e' * 40 }; parents = @(@{ sha = $init }) }
+                }
+                "$api/releases" { $state.releases.ToArray() }
+                "$api/releases/tags/*" { return $state.releases | Where-Object tag_name -CEQ ($Path -split '/')[-1] }
+                "$api/releases/*" {
+                    if (-not $state.artifact -or $Method -cne 'DELETE') { throw 'A release write was attempted before evidence.' }
+                    $id = [long] ($Path -split '/')[-1]
+                    $null = $state.releases.RemoveAll({ param($item) $item.id -eq $id })
+                }
+                "$api/git/matching-refs/tags" { $state.tags.ToArray() }
+                "$api/git/refs/tags/*" {
+                    if (-not $state.artifact -or $Method -cne 'DELETE') { throw 'A tag write was attempted before evidence.' }
+                    $ref = 'refs/tags/' + ($Path -split '/')[-1]
+                    $null = $state.tags.RemoveAll({ param($item) $item.ref -ceq $ref })
+                }
+                "$api/labels" {
+                    if ($Method -ceq 'POST') {
+                        $label = @{ id = [long] ($state.labels.Count + 100); name = $Body.name }
+                        $state.labels.Add($label)
+                        $label
+                    } else {
+                        $state.labels.ToArray()
+                    }
+                }
+                "$api/labels/*" {
+                    if (-not $state.artifact -or $Method -cne 'DELETE') { throw 'A label write was attempted before evidence.' }
+                    $name = [uri]::UnescapeDataString(($Path -split '/')[-1])
+                    $null = $state.labels.RemoveAll({ param($item) $item.name -ceq $name })
+                }
+                '/repos/PSModule/Release-GHRepository/actions/artifacts/*' {
+                    @{
+                        id = [long] $state.run; name = "release-fixture-evidence-$($state.run)-1"
+                        expired = -not $state.artifact; workflow_run = @{ id = [long] $state.run }
+                    }
+                }
+                default { throw "Unexpected fixture API request: $Method $Path" }
+            }
         }
         Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureLegacyScenario {
-            throw 'A test case started unexpectedly.'
+            if (-not $Runtime -or $ExpectedMain -cne $state.head -or $state.labels.Count -ne 6) {
+                throw 'A case started before setup or from a different base.'
+            }
+            $state.scenarios.Add($Scenario)
+            $number = [int] $state.run * 100 + $state.scenarios.Count
+            $source = '{0:x40}' -f $number
+            $case = @{
+                number = $number; caseId = $CaseId; scenario = $Scenario; source = $source; head = $source; parent = $ExpectedMain
+                candidate = '750abed0ecab02394554b610dc3aa191e75e3248'; url = "https://github.com/$repo/pull/$number"
+                activity = if ($Scenario -ceq 'legacy-prerelease') { 'labeled' } else { 'closed' }
+            }
+            $tag = switch -CaseSensitive ($Scenario) {
+                'one-step' { 'v0.0.1' }
+                'legacy-patch' { 'v0.0.2' }
+                'legacy-minor' { 'v0.1.0' }
+                'legacy-auto-on' { 'v0.1.1' }
+                'legacy-settings' { 'v0.1.2' }
+                'legacy-major' { 'v1.0.0' }
+                'legacy-prerelease' { "v1.0.1-releasefixture$($CaseId.Replace('-', '')).1" }
+            }
+            $id = $null
+            $prerelease = $Scenario -ceq 'legacy-prerelease'
+            if ($tag) {
+                $id = [long] $number + 50000
+                $state.releases.Add(@{ id = $id; tag_name = $tag; draft = $false; prerelease = $prerelease; immutable = $false; assets = @() })
+                $state.tags.Add(@{ ref = "refs/tags/$tag"; object = @{ sha = $source; type = 'commit' } })
+            }
+            if ($prerelease) {
+                $state.caseRef = @{ ref = "refs/heads/release-fixture/$CaseId"; object = @{ sha = $source; type = 'commit' } }
+            } else {
+                $state.head = $source
+            }
+            $report = @{ tag = $tag }
+            $state.cases[$number] = @{ case = $case; report = $report; releaseId = $id; comment = @{ id = $number; body = 'verified' } }
+            @{ case = $case; report = $report }
         }
-        Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureCleanup {
-            if ($Apply) { $state.events.Add('Delete verified release/tag pairs') }
-            @{ main = $script:tested; remove = @(@{ releaseId = 123 }); cases = @() }
+        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureCleanupCase {
+            $state.cases[[int] $Entry.pullRequest]
         }
         Mock -ModuleName ReleaseFixture -CommandName Reset-ReleaseFixtureRuntime {
-            $state.events.Add("Reset $ExpectedHead to $Init")
+            if ($ExpectedHead -cne $state.head -or $Cases.Count -ne 9 -or $state.releases.Count -or $state.tags.Count) {
+                throw 'The reset did not follow verified release and tag cleanup.'
+            }
             $state.head = $Init
+            $state.caseRef = $null
         }
     }
 
-    It 'does not try to overwrite a dirty starting runtime' {
-        $state.head = $script:tested
-        { Invoke-ReleaseFixtureLifecycle -Stage Legacy -Directory $folder -Confirm:$false } |
-            Should -Throw -ExpectedMessage '*runtime*init*'
-        Should -Invoke -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureLegacyScenario -Times 0 -Exactly
-        Should -Invoke -ModuleName ReleaseFixture -CommandName Reset-ReleaseFixtureRuntime -Times 0 -Exactly
-        Test-Path -LiteralPath (Join-Path -Path $folder -ChildPath 'batch.json') | Should -BeFalse
-    }
-
-    Context 'After validated cases' {
-        BeforeEach {
-            $state.head = $script:tested
-            $null = New-Item -Path $folder -ItemType Directory
-            $batch = @{
-                main = $script:tested; init = $script:base; run = '100'; attempt = '1'; baseline = 'historical'; cases = @()
-            }
-            $batch | ConvertTo-Json | Set-Content -LiteralPath (Join-Path -Path $folder -ChildPath 'batch.json')
-            @{ main = $script:tested; remove = @(@{ releaseId = 123 }) } | ConvertTo-Json |
-                Set-Content -LiteralPath (Join-Path -Path $folder -ChildPath 'plan.json')
-        }
-
-        It 'deletes the verified inventory before resetting the exact tested head and verifies the restored baseline' {
-            Invoke-ReleaseFixtureLifecycle -Stage Cleanup -Directory $folder -ArtifactId '24' -Confirm:$false
-            $state.events.ToArray() | Should -Be @(
-                'Delete verified release/tag pairs', 'Inventory', "Reset $script:tested to $script:base", 'Inventory'
+    It 'sets up and cleans up two consecutive batches on the same README-only fixture' {
+        $expected = 'one-step', 'legacy-no-release', 'legacy-auto-off', 'legacy-patch', 'legacy-minor', 'legacy-auto-on',
+        'legacy-settings', 'legacy-major', 'legacy-prerelease'
+        foreach ($runId in '81', '82') {
+            $dir = Join-Path -Path $folder -ChildPath $runId
+            $null = New-Item -ItemType Directory -Path $folder -Force
+            $state.run = $runId
+            $state.scenarios.Clear()
+            $state.artifact = $false
+            Invoke-ReleaseFixtureLifecycle -Stage Run -Directory $dir -Confirm:$false
+            $state.scenarios.ToArray() | Should -Be $expected
+            Invoke-ReleaseFixtureLifecycle -Stage Plan -Directory $dir -Confirm:$false
+            $plan = Get-Content -LiteralPath (Join-Path -Path $dir -ChildPath 'plan.json') -Raw | ConvertFrom-Json -AsHashtable
+            $plan.remove.tag | Should -Be @(
+                'v0.0.1', 'v0.0.2', 'v0.1.0', 'v0.1.1', 'v0.1.2', 'v1.0.0', "v1.0.1-releasefixture${runId}109.1"
             )
+            $state.artifact = $true
+            Invoke-ReleaseFixtureLifecycle -Stage Cleanup -Directory $dir -ArtifactId $runId -Confirm:$false
+            $state.head | Should -BeExactly $init
+            $state.caseRef | Should -BeNullOrEmpty
+            $state.releases.Count | Should -Be 0
+            $state.tags.Count | Should -Be 0
+            $state.labels.name | Should -BeExactly 'bug'
         }
+    }
 
-        It 'does not write when the retained evidence artifact does not belong to this run' {
-            Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureRequest {
-                @{ id = 24; name = 'release-fixture-evidence-100-1'; expired = $false; workflow_run = @{ id = 101 } }
-            }
-            { Invoke-ReleaseFixtureLifecycle -Stage Cleanup -Directory $folder -ArtifactId '24' -Confirm:$false } |
-                Should -Throw -ExpectedMessage '*evidence artifact*'
-            $state.events.Count | Should -Be 0
-        }
+    It 'refuses to write when the installer cannot bypass the runtime rule' {
+        $state.capability = 'pull_requests_only'
+        { Invoke-ReleaseFixtureLifecycle -Stage Run -Directory $folder -Confirm:$false } |
+            Should -Throw -ExpectedMessage '*cannot bypass*'
+        $state.writes.Count | Should -Be 0
+    }
 
-        It 'never resets after the verified release/tag cleanup fails' {
-            Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureCleanup { throw 'Inventory drifted.' }
-            { Invoke-ReleaseFixtureLifecycle -Stage Cleanup -Directory $folder -ArtifactId '24' -Confirm:$false } |
-                Should -Throw -ExpectedMessage '*Inventory drifted*'
-            $state.events.Count | Should -Be 0
-        }
+    It 'refuses to write when the runtime rule permits another actor' {
+        $state.bypass = 15368
+        { Invoke-ReleaseFixtureLifecycle -Stage Run -Directory $folder -Confirm:$false } |
+            Should -Throw -ExpectedMessage '*only runtime ruleset bypass actor*'
+        $state.writes.Count | Should -Be 0
+    }
+
+    It 'does not treat an existing release as part of setup or the batch' {
+        $state.releases.Add(@{ id = 555; tag_name = 'v0.0.1' })
+        { Invoke-ReleaseFixtureLifecycle -Stage Run -Directory $folder -Confirm:$false } |
+            Should -Throw -ExpectedMessage '*inventory has unexpected*'
+        $state.writes.Count | Should -Be 0
+    }
+
+    It 'refuses to create a batch when GitHub would prevent release cleanup' {
+        $state.immutable = $true
+        { Invoke-ReleaseFixtureLifecycle -Stage Run -Directory $folder -Confirm:$false } |
+            Should -Throw -ExpectedMessage '*must allow mutable releases*'
+        $state.writes.Count | Should -Be 0
+    }
+
+    It 'does not delete or reset when cleanup sees <Problem>' -ForEach @(
+        @{ Problem = 'no retained evidence'; Message = '*evidence artifact*'; Archive = $false }
+        @{ Problem = 'an unknown publication'; Message = '*inventory has unexpected*'; Archive = $true }
+    ) {
+        Invoke-ReleaseFixtureLifecycle -Stage Run -Directory $folder -Confirm:$false
+        Invoke-ReleaseFixtureLifecycle -Stage Plan -Directory $folder -Confirm:$false
+        $state.artifact = $Archive
+        if ($Archive) { $state.releases.Add(@{ id = 500; tag_name = 'v3.0.0' }) }
+        $before = $state.head
+        { Invoke-ReleaseFixtureLifecycle -Stage Cleanup -Directory $folder -ArtifactId $state.run -Confirm:$false } |
+            Should -Throw -ExpectedMessage $Message
+        @($state.writes | Where-Object { $_ -like 'DELETE *' }).Count | Should -Be 0
+        $state.head | Should -BeExactly $before
     }
 }
 
-Describe 'Preparing the runtime from the deployed producer seed' {
-    BeforeEach {
-        $script:bootstrap = @{
-            init = $null; runtime = $null; bodies = [System.Collections.Generic.List[object]]::new()
-        }
-        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeContext { @{ run = '100'; attempt = '1' } }
-        Mock -ModuleName ReleaseFixture -CommandName Assert-ReleaseFixtureRepository {}
-        Mock -ModuleName ReleaseFixture -CommandName Assert-ReleaseFixtureRuntimeProtection {}
-        Mock -ModuleName ReleaseFixture -CommandName Assert-ReleaseFixtureCleanupIdle {}
-        Mock -ModuleName ReleaseFixture -CommandName Wait-ReleaseFixtureIdle {}
-        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureStartBaseline { 'rollout' }
-        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureMain { $script:base }
-        Mock -ModuleName ReleaseFixture -CommandName Assert-ReleaseFixtureSeed {
-            if ($PassThru) {
-                @{
-                    sha  = 'd' * 40
-                    tree = @(
-                        @{ path = 'tests/cases/401-1.json'; type = 'blob' }
-                        @{ path = '.github/workflows/Release-Test.yml'; type = 'blob' }
-                    )
-                }
-            }
-        }
-        Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureRequest {
-            if ($Path -like '*/compare/*') { return @{ status = 'ahead'; merge_base_commit = @{ sha = $script:base } } }
-            $ref = switch -Wildcard ($Path) {
-                '*/matching-refs/heads/release-fixture-init' { 'init' }
-                '*/matching-refs/heads/release-fixture-runtime' { 'runtime' }
-            }
-            if ($ref) {
-                if ($script:bootstrap[$ref]) {
-                    @{ ref = "refs/heads/release-fixture-$ref"; object = @{ type = 'commit'; sha = $script:bootstrap[$ref] } }
-                }
-                return
-            }
-            if ($Method -cne 'POST') { throw "Unexpected request: $Method $Path" }
-            $script:bootstrap.bodies.Add($Body)
-            switch -Wildcard ($Path) {
-                '*/git/trees' { @{ sha = 'e' * 40 } }
-                '*/git/commits' { @{ sha = $script:tested; tree = @{ sha = $Body.tree }; parents = @(@{ sha = $script:base }) } }
-                '*/git/refs' {
-                    $branch = ($Body.ref -split '-')[-1]
-                    $script:bootstrap[$branch] = $Body.sha
-                    @{ ref = $Body.ref; object = @{ type = 'commit'; sha = $Body.sha } }
-                }
-                default { throw "Unexpected write: $Path" }
-            }
-        }
-    }
-
-    It 'creates only the two fixed refs from a derived tree that omits old case files' {
-        Invoke-ReleaseFixtureLifecycle -Stage Prepare -Directory $TestDrive -Confirm:$false
-        $script:bootstrap.bodies.Count | Should -Be 4
-        $script:bootstrap.bodies[0].tree.path | Should -BeExactly 'tests/cases/401-1.json'
-        $script:bootstrap.bodies[1].parents | Should -Be $script:base
-        $script:bootstrap.bodies[2].ref | Should -BeExactly 'refs/heads/release-fixture-init'
-        $script:bootstrap.bodies[3].ref | Should -BeExactly 'refs/heads/release-fixture-runtime'
-        $script:bootstrap.runtime | Should -BeExactly $script:tested
-
-        Invoke-ReleaseFixtureLifecycle -Stage Prepare -Directory $TestDrive -Confirm:$false
-        $script:bootstrap.bodies.Count | Should -Be 4
-    }
-
-    It 'never overwrites an existing runtime with an unrelated head' {
-        $script:bootstrap.init = $script:base
-        $script:bootstrap.runtime = $script:tested
-        { Invoke-ReleaseFixtureLifecycle -Stage Prepare -Directory $TestDrive -Confirm:$false } |
-            Should -Throw -ExpectedMessage '*existing runtime*'
-        $script:bootstrap.bodies.Count | Should -Be 0
-    }
-}
-
-Describe 'The exact Git ref restore' {
-    BeforeEach {
+Describe 'The Git reset' {
+    It 'keeps the README-only init and case refs intact on a stale lease, then atomically removes the batch refs and files' {
         $PSNativeCommandUseErrorActionPreference = $true
-        $source = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
-        $script:remote = "$source-remote"
+        $source = Join-Path -Path $TestDrive -ChildPath 'local-git'
+        $remote = "$source-remote"
         git init --quiet --initial-branch=main $source
-        git -C $source -c user.name=Test -c user.email=test@example.invalid commit --quiet --allow-empty -m 'Init'
-        $script:init = git -C $source rev-parse HEAD
-        git -C $source branch release-fixture-init
-        git -C $source switch --quiet -c release-fixture-runtime
-        git -C $source -c user.name=Test -c user.email=test@example.invalid commit --quiet --allow-empty -m 'Test case'
-        $script:head = git -C $source rev-parse HEAD
-        git -C $source branch release-fixture/100-108 $script:head
-        git -C $source branch release-fixture/99-101 $script:init
+        Copy-Item -LiteralPath $script:readme -Destination (Join-Path -Path $source -ChildPath 'README.md')
+        git -C $source add -- README.md
+        git -C $source -c user.name=Test -c user.email=test@example.invalid commit --quiet -m 'Init'
+        $init = git -C $source rev-parse HEAD
+        Set-Content -LiteralPath (Join-Path -Path $source -ChildPath 'fixture.txt') -Value 'transient'
+        git -C $source add -- fixture.txt
+        git -C $source -c user.name=Test -c user.email=test@example.invalid commit --quiet -m 'Install'
+        $head = git -C $source rev-parse HEAD
+        git -C $source branch release-fixture/81-109 $head
         git clone --quiet --bare $source "$remote.git"
-    }
 
-    It 'restores runtime and removes only verified case heads, with no ref changes if a lease is stale' {
         InModuleScope ReleaseFixture -Parameters @{ Remote = $remote; Init = $init; Head = $head } {
             param($Remote, $Init, $Head)
 
@@ -194,28 +298,18 @@ Describe 'The exact Git ref restore' {
             try {
                 $script:fixtureUrl = $Remote
                 $env:GH_TOKEN = 'local-git-test'
-                $params = @{ Init = $Init; Confirm = $false }
-                $case = @{ caseId = '100-108'; head = $Head }
-                { Reset-ReleaseFixtureRuntime @params -ExpectedHead ('d' * 40) -Cases @($case) } | Should -Throw
-                (git "--git-dir=$Remote.git" rev-parse refs/heads/release-fixture-runtime) | Should -BeExactly $Head
-                (git "--git-dir=$Remote.git" rev-parse refs/heads/release-fixture/100-108) | Should -BeExactly $Head
-
-                $case.head = $Init
-                { Reset-ReleaseFixtureRuntime @params -ExpectedHead $Head -Cases @($case) } |
-                    Should -Throw -ExpectedMessage '*case ref*changed*'
-                (git "--git-dir=$Remote.git" rev-parse refs/heads/release-fixture-runtime) | Should -BeExactly $Head
-
-                $case.head = $Head
-                Reset-ReleaseFixtureRuntime @params -ExpectedHead $Head -Cases @($case)
+                $params = @{ Init = $Init; Cases = @(@{ caseId = '81-109'; head = $Head }); Confirm = $false }
+                { Reset-ReleaseFixtureRuntime @params -ExpectedHead ('d' * 40) } | Should -Throw
+                (git "--git-dir=$Remote.git" rev-parse refs/heads/main) | Should -BeExactly $Head
+                (git "--git-dir=$Remote.git" rev-parse refs/heads/release-fixture/81-109) | Should -BeExactly $Head
+                Reset-ReleaseFixtureRuntime @params -ExpectedHead $Head
             } finally {
                 $script:fixtureUrl = $url
                 $env:GH_TOKEN = $token
             }
         }
-        (git "--git-dir=$remote.git" rev-parse refs/heads/release-fixture-runtime) | Should -BeExactly $init
         (git "--git-dir=$remote.git" rev-parse refs/heads/main) | Should -BeExactly $init
-        (git "--git-dir=$remote.git" rev-parse refs/heads/release-fixture-init) | Should -BeExactly $init
-        $caseRefs = @(git "--git-dir=$remote.git" for-each-ref --format='%(refname)' refs/heads/release-fixture/)
-        $caseRefs | Should -Be @('refs/heads/release-fixture/99-101')
+        @(git "--git-dir=$remote.git" for-each-ref --format='%(refname)' refs/heads) | Should -Be @('refs/heads/main')
+        @(git "--git-dir=$remote.git" ls-tree -r --name-only refs/heads/main) | Should -Be @('README.md')
     }
 }

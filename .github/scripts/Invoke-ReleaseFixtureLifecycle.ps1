@@ -5,13 +5,13 @@
     Run one stage of the protected fixture test workflow.
 
     .EXAMPLE
-    ./Invoke-ReleaseFixtureLifecycle.ps1 -Stage Legacy
+    ./Invoke-ReleaseFixtureLifecycle.ps1 -Stage Run
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    # Prepare the refs, run published-action cases, verify cleanup evidence, or restore the runtime.
+    # Set up and test, verify cleanup evidence, or reset the runtime.
     [Parameter(Mandatory)]
-    [ValidateSet('Prepare', 'Legacy', 'Plan', 'Cleanup')]
+    [ValidateSet('Run', 'Plan', 'Cleanup')]
     [string] $Stage,
 
     # The retained artifact ID from the evidence upload step.
