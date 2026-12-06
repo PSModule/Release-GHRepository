@@ -20,6 +20,10 @@ on: # zizmor: ignore[dangerous-triggers]
       candidate_pr:
         description: Open producer pull request number. Omit to test the dispatch commit if it supports the fixture contract.
         type: string
+      lifecycle:
+        description: Run all cases and restore the initialized fixture. Requires the prepared runtime default branch.
+        type: boolean
+        default: false
       fixture_pr:
         description: Merged fixture pull request number (recovery only; verifies the push instead of running a case)
         type: string
@@ -39,7 +43,7 @@ defaults:
 
 jobs:
   Run:
-    name: Run a scenario and verify its reports
+    name: Run and verify fixture tests
     if: >-
       github.repository == 'PSModule/Release-GHRepository' &&
       github.ref == 'refs/heads/main' &&
@@ -50,11 +54,14 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.id == github.event.repository.id))
     runs-on: ubuntu-24.04
-    # Up to ten minutes each for the open report, the fixture checks, and the push report.
-    timeout-minutes: 40
+    timeout-minutes: 145
     permissions:
+      actions: read
+      checks: read
       contents: read
       pull-requests: read
+    env:
+      FIXTURE_LIFECYCLE: ${{ inputs.lifecycle || vars.RELEASE_FIXTURE_LIFECYCLE == 'true' }}
     steps:
       - name: Confirm the exact repository and ref
         run: |
@@ -87,11 +94,83 @@ jobs:
           permission-pull-requests: write
 
       - name: Run the case, merge it with the fixture token, and verify both reports
+        if: env.FIXTURE_LIFECYCLE != 'true'
+        timeout-minutes: 35
         env:
           GH_TOKEN: ${{ steps.fixture-token.outputs.token }}
           CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
           SCENARIO: ${{ inputs.scenario }}
         run: ./.github/scripts/Invoke-ReleaseFixture.ps1 -Mode Run -Scenario $env:SCENARIO -Candidate $env:CANDIDATE_SHA
+
+      - name: Verify init and run the legacy matrix
+        id: legacy
+        if: env.FIXTURE_LIFECYCLE == 'true'
+        timeout-minutes: 50
+        env:
+          GH_TOKEN: ${{ steps.fixture-token.outputs.token }}
+          RELEASE_FIXTURE_READ_TOKEN: ${{ secrets.RELEASE_FIXTURE_READ_TOKEN || github.token }}
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
+        run: ./.github/scripts/Invoke-ReleaseFixtureLifecycle.ps1 -Stage Legacy -Candidate $env:CANDIDATE_SHA
+
+      - name: Refresh the fixture token for the candidate matrix
+        id: candidate-token
+        if: steps.legacy.outcome == 'success'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SHELLY_CLIENT_ID }}
+          private-key: ${{ secrets.SHELLY_PRIVATE_KEY }}
+          owner: PSModule
+          repositories: Release-GHRepository-Test
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Run all cases for the exact candidate
+        if: steps.legacy.outcome == 'success'
+        timeout-minutes: 50
+        env:
+          GH_TOKEN: ${{ steps.candidate-token.outputs.token }}
+          RELEASE_FIXTURE_READ_TOKEN: ${{ secrets.RELEASE_FIXTURE_READ_TOKEN || github.token }}
+        run: ./.github/scripts/Invoke-ReleaseFixtureLifecycle.ps1 -Stage Candidate
+
+      - name: Mint a fixture token for teardown
+        id: cleanup-token
+        if: always() && steps.legacy.outputs.initialized == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SHELLY_CLIENT_ID }}
+          private-key: ${{ secrets.SHELLY_PRIVATE_KEY }}
+          owner: PSModule
+          repositories: Release-GHRepository-Test
+          permission-contents: write
+          permission-pull-requests: read
+
+      - name: Verify the finished case prefix and prepare cleanup evidence
+        id: cleanup-plan
+        if: always() && steps.cleanup-token.outcome == 'success'
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ steps.cleanup-token.outputs.token }}
+          RELEASE_FIXTURE_READ_TOKEN: ${{ secrets.RELEASE_FIXTURE_READ_TOKEN || github.token }}
+        run: ./.github/scripts/Invoke-ReleaseFixtureLifecycle.ps1 -Stage Plan
+
+      - name: Retain fixture evidence before cleanup
+        id: evidence
+        if: always() && steps.legacy.outputs.initialized == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-fixture-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-fixture-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+
+      - name: Remove verified releases and tags and restore the runtime
+        if: always() && steps.cleanup-plan.outcome == 'success' && steps.evidence.outcome == 'success'
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ steps.cleanup-token.outputs.token }}
+          RELEASE_FIXTURE_READ_TOKEN: ${{ secrets.RELEASE_FIXTURE_READ_TOKEN || github.token }}
+          RELEASE_FIXTURE_PRODUCER_TOKEN: ${{ github.token }}
+          FIXTURE_EVIDENCE_ARTIFACT_ID: ${{ steps.evidence.outputs.artifact-id }}
+        run: ./.github/scripts/Invoke-ReleaseFixtureLifecycle.ps1 -Stage Cleanup -ArtifactId $env:FIXTURE_EVIDENCE_ARTIFACT_ID
 
   Verify:
     name: Verify the fixture push report

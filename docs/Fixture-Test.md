@@ -8,7 +8,55 @@ current implementation, which does not yet meet that specification.
 1. [Verify and retain the `v0.0.1` baseline](#verify-the-historical-legacy-baseline) before you deploy the new seed.
 2. Deploy the approved seed, check the label prerequisites, and [run all eight legacy cases](#test-documented-v203-behavior).
 3. [Test the exact candidate separately](#test-the-exact-candidate-after-the-legacy-matrix) with the current fixture inventory.
-4. Enable the [automatic candidate check](#test-a-producer-pull-request-automatically) after both sets of evidence pass.
+4. [Prepare the resettable fixture branch](#prepare-the-runtime-once) after both sets of evidence pass.
+
+## Run the full fixture lifecycle
+
+This mode runs in **Fixture Test** on producer `main`. After you prepare the runtime, select `lifecycle` and set `candidate_pr`
+to an open producer pull request. Leave `fixture_pr` empty. The selected `scenario` does not affect a lifecycle run.
+One workflow holds the same concurrency group as **Fixture Pair Test** through setup, testing, evidence upload, and cleanup.
+
+1. **Check setup.** The fixture must have only the historical `v0.0.1` release and tag. Its default branch,
+   `release-fixture-runtime`, must point to the same commit as the protected `release-fixture-init` branch.
+   Init must match the producer-owned seed and contain no case files. The workflow checks the required rules and labels.
+   If the runtime is dirty, it stops. It does not overwrite the evidence of a previous run.
+2. **Test.** Run all eight legacy cases in the documented order. Then run `one-step`, `configured-default`, `missing-decision`,
+   `staged`, `preview`, `skip`, and `ci-failure` for the exact candidate SHA. Each case uses real GitHub events.
+   The candidate does not receive the producer's Shelly token.
+3. **Save evidence and restore.** After fixture workflows finish, verify the reports, release IDs, tags, and exact chain of test
+   commits. Upload the evidence to the producer run. Delete only the verified release/tag pairs, then restore
+   `release-fixture-runtime` to the exact post-init SHA. The Git push refuses to overwrite a different head.
+   This push does not start a release test. Fixture `main`, the init ref, `v0.0.1`, and PR history stay unchanged.
+
+The workflow attempts cleanup even if a test fails. It can clean up a verified prefix when the failed case left no unverified
+changes. An open case, unknown release or ref, invalid evidence, or failed upload blocks cleanup. Keep the failed run's artifact
+and inspect the fixture before starting another run. A canceled or interrupted teardown can leave a partial batch.
+
+### Prepare the runtime once
+
+Both the legacy and candidate actions publish in response to events on the fixture's actual default branch. The workflow does
+not move protected `main`, adjust GitHub settings, or grant permissions. A fixture administrator must prepare the dedicated
+runtime before you enable this mode:
+
+1. With the currently deployed seed, pass the [exact `#109` check](#test-the-exact-candidate-after-the-legacy-matrix).
+   Then use the guarded [operator cleanup](#clean-up-a-completed-batch) from the producer revision that matches that seed.
+   The fixture inventory must contain only the retained `v0.0.1` pair before you continue.
+2. Deploy the new producer seed through the approved fixture contribution path. Prepare `release-fixture-init` with that seed
+   and no `tests/cases/` files. Its commit must descend from the historical `v0.0.1` commit.
+   Point `release-fixture-runtime` to the same commit. Do not rewrite `main`.
+3. Keep the existing protections on historical `main` by exact branch name, not just the default-branch selector. Protect init
+   from deletion, force pushes, and updates except approved seed maintenance. Restrict updates to the runtime branch to Shelly.
+   The runtime must not inherit a non-fast-forward rule. Only Shelly may squash the test PRs and reset that branch.
+   Do not grant this bypass to candidate jobs or relax `main`.
+   Set the fixture default to `release-fixture-runtime` only after these rules are active.
+4. Run one approved lifecycle check before enabling it automatically. The producer job must be able to read the public fixture's
+   Actions and Checks metadata. If the producer job token cannot read them, provide a fixture-scoped read-only
+   `RELEASE_FIXTURE_READ_TOKEN` secret. Do not widen Shelly's write token. Check that the producer run retained the evidence and
+   that the runtime returns to the exact init SHA with only the baseline release and tag. Then set `RELEASE_FIXTURE_LIFECYCLE`
+   and `RELEASE_FIXTURE_PR_TESTS` to `true` for automatic candidate runs.
+
+To update the seed, stop new fixture runs and use the approved seed maintenance procedure to advance both init and runtime while
+the inventory is at the baseline. Each run checks the seed bytes. A mismatch does not trigger an automatic deployment or overwrite.
 
 ## Test a producer pull request automatically
 
@@ -28,9 +76,9 @@ The driver writes a case file with the exact producer SHA. GitHub then runs the 
 `PSModule/Release-GHRepository-Test`. Those workflows check out the producer action at that SHA. Only the fixture runs
 the candidate action. No fork, branch name input, or fixture dispatch is necessary.
 
-The automatic run uses the `one-step` patch case. It does not run the full bump matrix or reset the fixture. The request job
-only starts the work. Check the **Fixture Test** run summary for the producer pull request, exact SHA, fixture pull request,
-and release evidence. For an already-open pull request, use the manual `candidate_pr` input to test its current head.
+With `RELEASE_FIXTURE_LIFECYCLE=true`, the automatic run uses the [full lifecycle](#run-the-full-fixture-lifecycle). Before
+cutover, the request uses the original `one-step` patch case. The request job only starts the work. Check the **Fixture Test**
+summary for the exact candidate SHA and the fixture evidence. For an already-open pull request, use the manual `candidate_pr` input.
 
 ## Trusted fixture seed
 
@@ -48,8 +96,8 @@ The seed files keep their exact bytes (`-text -whitespace` in `.gitattributes`).
 
 Maintenance check: `Assert-ReleaseFixtureSeed -Main <fixture main SHA>` with a read token prints nothing when the files match.
 
-Maintainers can run [Fixture Test](../.github/workflows/Fixture-Test.yml) from `main` in this repository after the
-[fixture repository](https://github.com/PSModule/Release-GHRepository-Test) has the schema-2 contract and workflows.
+Before the lifecycle cutover, maintainers can run [Fixture Test](../.github/workflows/Fixture-Test.yml) from producer `main`
+after the [fixture repository](https://github.com/PSModule/Release-GHRepository-Test) has the schema-2 contract and workflows.
 
 | Input | Run a case | Verify a push (recovery) |
 | --- | --- | --- |
@@ -308,10 +356,12 @@ the result to enable automatic checks or reset the original matrix inventory.
 
 ## Clean up a completed batch
 
-Use the producer command only for `PSModule/Release-GHRepository-Test` (repository ID `1477027955`).
+Use this operator procedure for the original fixture on `main` before switching its default. It applies only to
+`PSModule/Release-GHRepository-Test` (repository ID `1477027955`).
 It never deletes `v0.0.1` (release ID `469899766`, tag commit `85c5a611586dfaba8d646de475db82468b952048`).
 It removes only the verified release and tag pairs of the selected batch. It does not change branches, pull requests,
-workflows, permissions, or the legacy `AutoCleanup: false` setting. There is no automatic cleanup or new workflow.
+workflows, permissions, or the legacy `AutoCleanup: false` setting. The [full lifecycle](#run-the-full-fixture-lifecycle)
+has a separate in-workflow cleanup path for the resettable runtime.
 
 **Before the first reset:** Keep all six matrix releases and tags until the [exact `#109` check](#test-the-exact-candidate-after-the-legacy-matrix)
 passes. Include the eight legacy fixture pull requests (10 through 17) and the fixture pull request from that passing
@@ -365,10 +415,10 @@ stop and compare the remaining inventory with the saved evidence. Do not rerun a
 by tag pattern.
 
 The credential-free local tests simulate the GitHub HTTP boundary. They do not exercise GitHub's DELETE permissions or
-the live removal of a release or tag:
+the live removal of a release or tag. The lifecycle tests also use a local Git repository to verify the ref reset and lease:
 
 ```powershell
-Invoke-Pester -Path .\tests\ReleaseFixtureCleanup.Tests.ps1
+Invoke-Pester -Path .\tests
 ```
 
 ## Check historical evidence without writing to the fixture

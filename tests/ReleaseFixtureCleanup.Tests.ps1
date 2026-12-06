@@ -12,12 +12,14 @@ BeforeAll {
     $legacySha = '750abed0ecab02394554b610dc3aa191e75e3248'
     $candidateSha = 'a' * 40
     $main = 'b' * 40
-    $seedTree = @(git -C $root ls-tree -r 'HEAD:fixtures/release-fixture/seed' | ForEach-Object {
-            $metadata, $path = $_ -split "`t", 2
-            $mode, $type, $sha = $metadata -split ' '
-            @{ path = $path; mode = $mode; type = $type; sha = $sha }
+    $seedRoot = Join-Path -Path $root -ChildPath 'fixtures' -AdditionalChildPath 'release-fixture', 'seed'
+    $seedTree = @(Get-ChildItem -LiteralPath $seedRoot -Recurse -File -Force | ForEach-Object {
+            $sha = git -C $root hash-object --no-filters -- $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Could not hash the fixture seed file $($_.FullName)." }
+            $path = [IO.Path]::GetRelativePath($seedRoot, $_.FullName).Replace('\', '/')
+            @{ path = $path; mode = '100644'; type = 'blob'; sha = $sha }
         })
-    if ($LASTEXITCODE -ne 0 -or $seedTree.Count -eq 0) { throw 'The committed fixture seed is required for this test.' }
+    if ($seedTree.Count -eq 0) { throw 'The fixture seed files are required for this test.' }
 
     $script:originalFixtureToken = $env:GH_TOKEN
     $script:originalReadToken = $env:RELEASE_FIXTURE_READ_TOKEN
@@ -200,6 +202,42 @@ Describe 'The static release fixture cleanup' {
         $state.get["$api/pulls?state=open"] = @(@{ number = 99; head = @{ ref = 'dependabot/github_actions/actions/checkout-7.0.1' } })
         (Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath).remove.Count | Should -Be 2
         $state.writes.Count | Should -Be 0
+    }
+
+    Context 'Hosted cleanup' {
+        BeforeEach {
+            Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeContext { @{ run = '100'; attempt = '1' } }
+            Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeInit { $main }
+            $state.runtimeRef = "$api/git/ref/heads/release-fixture-runtime"
+            $state.get[$api].default_branch = 'release-fixture-runtime'
+            $state.get[$state.runtimeRef] = @{ ref = 'refs/heads/release-fixture-runtime'; object = @{ type = 'commit'; sha = $main } }
+            $state.get["$api/git/matching-refs/heads/release-fixture/"] = @()
+            $state.releases.RemoveRange(1, 2)
+            $state.tags.RemoveRange(1, 2)
+            $state.batch = @{ init = $main; main = $main; candidate = $candidateSha; run = '100'; attempt = '1'; cases = @() }
+            $state.batch | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $state.batchPath
+        }
+
+        It 'refuses apply when the verified plan no longer matches the retained evidence' {
+            $plan = Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath -Runtime
+            $plan.main = 'f' * 40
+            $planPath = Join-Path -Path $TestDrive -ChildPath 'archived-plan.json'
+            $plan | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $planPath
+
+            $apply = @{ BatchPath = $state.batchPath; ReviewedPlanPath = $planPath; EvidencePath = $evidencePath; Runtime = $true }
+            { Invoke-ReleaseFixtureCleanup @apply -Apply -Confirm:$false } |
+                Should -Throw -ExpectedMessage '*does not match the retained plan*'
+            $state.writes.Count | Should -Be 0
+        }
+
+        It 'refuses to plan a reset when a verified case does not account for a runtime commit' {
+            $state.batch.main = 'e' * 40
+            $state.get[$state.runtimeRef].object.sha = $state.batch.main
+            $state.batch | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $state.batchPath
+            { Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath -Runtime } |
+                Should -Throw -ExpectedMessage '*end of the verified case series*'
+            $state.writes.Count | Should -Be 0
+        }
     }
 
     It 'archives evidence first, removes only the two approved pairs, and preserves the baseline and main' {

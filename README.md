@@ -119,5 +119,5 @@ permissions:
 
 ## Fixture maintenance
 
-Maintainers can [preview and reset the release inventory of the static test fixture](docs/Fixture-Test.md#clean-up-a-completed-batch).
-This procedure does not change the release action or its `AutoCleanup` setting.
+The [fixture lifecycle](docs/Fixture-Test.md#run-the-full-fixture-lifecycle) checks a producer-owned seed, runs the test matrices,
+and restores the static test fixture after it saves the evidence. This does not change the release action or its `AutoCleanup` setting.

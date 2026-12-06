@@ -19,6 +19,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test the fixture driver and guarded reset
+        uses: PSModule/Invoke-Pester@4ff33199141fdf22568990b6107fe3148ae93a1c # v5.1.0
+        with:
+          Path: tests
+          Version: 6.1.0
+
       - name: Verify real pull requests, release, and tag through read-only REST calls
         shell: pwsh
         env:
