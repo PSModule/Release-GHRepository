@@ -3,7 +3,7 @@ name: Legacy release integration
 on:
   pull_request:
     branches: [main]
-    types: [closed]
+    types: [closed, labeled]
 
 permissions: {}
 
@@ -13,12 +13,14 @@ concurrency:
 
 jobs:
   Select:
-    name: Verify the merged legacy case
+    name: Verify the legacy case
     if: >-
       ${{ github.repository == 'PSModule/Release-GHRepository-Test'
       && github.repository_id == '1477027955'
-      && github.event_name == 'pull_request' && github.event.action == 'closed'
-      && github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main'
+      && github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'
+      && ((github.event.action == 'closed' && github.event.pull_request.merged == true)
+        || (github.event.action == 'labeled' && github.event.pull_request.state == 'open'
+          && github.event.label.name == 'prerelease'))
       && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id
       && github.event.pull_request.head.repo.full_name == github.repository
       && github.event.pull_request.base.repo.full_name == github.repository
@@ -37,13 +39,13 @@ jobs:
       head: ${{ steps.fixture.outputs.head }}
       source: ${{ steps.fixture.outputs.source }}
     steps:
-      - name: Check out the exact squash commit
+      - name: Check out the squash or trusted base for case selection
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.event.action == 'labeled' && github.event.pull_request.base.sha || github.event.pull_request.merge_commit_sha }}
           persist-credentials: false
 
-      - name: Verify the case, squash commit, and author
+      - name: Verify the case, exact source, and author
         id: fixture
         shell: pwsh
         env:
@@ -51,7 +53,7 @@ jobs:
         run: ./tests/Invoke-LegacyFixture.ps1 -Stage Select
 
   CI:
-    name: Test the exact squash commit
+    name: Test the exact source commit
     needs: Select
     if: ${{ needs.Select.outputs.caseId != '' }}
     runs-on: ubuntu-24.04
@@ -60,7 +62,7 @@ jobs:
     outputs:
       testedSha: ${{ steps.source.outputs.sha }}
     steps:
-      - name: Check out the exact squash commit
+      - name: Check out the exact source commit
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
           ref: ${{ needs.Select.outputs.source }}
@@ -80,7 +82,7 @@ jobs:
         run: |
           $sha = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $sha -cne $env:SOURCE) {
-            throw 'CI did not test the squash commit.'
+            throw 'CI did not test the exact source commit.'
           }
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha=$sha"
 
@@ -91,11 +93,13 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      pull-requests: read
     outputs:
       before: ${{ steps.gate.outputs.before }}
       expectedTag: ${{ steps.gate.outputs.expectedTag }}
+      duplicateTag: ${{ steps.gate.outputs.duplicateTag }}
     steps:
-      - name: Check out the exact squash commit
+      - name: Check out the exact source commit
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
           ref: ${{ needs.Select.outputs.source }}
@@ -107,17 +111,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FIXTURE_SOURCE: ${{ needs.Select.outputs.source }}
+          FIXTURE_CASE_ID: ${{ needs.Select.outputs.caseId }}
+          FIXTURE_SCENARIO: ${{ needs.Select.outputs.scenario }}
         run: ./tests/Invoke-LegacyFixture.ps1 -Stage Gate
 
   Publish:
-    name: Publish the legacy release
+    name: Run the legacy action on the squash
     needs: [Select, CI, Gate]
-    if: ${{ needs.Gate.result == 'success' }}
+    if: ${{ needs.Gate.result == 'success' && needs.Select.outputs.scenario != 'legacy-prerelease' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    outputs:
+      outcome: >-
+        ${{ (needs.Select.outputs.scenario == 'legacy-auto-on' || needs.Select.outputs.scenario == 'legacy-no-release')
+        && steps.defaults.outcome || steps.release.outcome }}
     steps:
-      # The action runs git push origin --tags. Git needs the job token even when no local tag exists.
+      # The action pushes tags. Git needs the job token even when no local tag exists.
       - name: Check out the exact squash commit with the job token
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
@@ -129,9 +139,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FIXTURE_SOURCE: ${{ needs.Select.outputs.source }}
-        run: ./tests/Invoke-LegacyFixture.ps1 -Stage Gate
+          FIXTURE_CASE_ID: ${{ needs.Select.outputs.caseId }}
+          FIXTURE_SCENARIO: ${{ needs.Select.outputs.scenario }}
+          FIXTURE_BEFORE: ${{ needs.Gate.outputs.before }}
+          FIXTURE_EXPECTED_TAG: ${{ needs.Gate.outputs.expectedTag }}
+          FIXTURE_DUPLICATE_TAG: ${{ needs.Gate.outputs.duplicateTag }}
+        run: ./tests/Invoke-LegacyFixture.ps1 -Stage Recheck
 
-      - name: Publish with the published legacy action
+      - name: Run with the default AutoPatching and IgnoreLabels inputs
+        id: defaults
+        if: ${{ needs.Select.outputs.scenario == 'legacy-auto-on' || needs.Select.outputs.scenario == 'legacy-no-release' }}
+        uses: PSModule/Release-GHRepository@750abed0ecab02394554b610dc3aa191e75e3248  # v2.0.3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          AutoCleanup: 'false'
+          CreateMajorTag: 'false'
+          CreateMinorTag: 'false'
+
+      - name: Run with explicit labels or caller configuration
+        id: release
+        if: ${{ needs.Select.outputs.scenario != 'legacy-auto-on' && needs.Select.outputs.scenario != 'legacy-no-release' }}
+        continue-on-error: ${{ needs.Select.outputs.scenario == 'legacy-auto-off' }}
         uses: PSModule/Release-GHRepository@750abed0ecab02394554b610dc3aa191e75e3248  # v2.0.3
         env:
           GH_TOKEN: ${{ github.token }}
@@ -140,19 +169,59 @@ jobs:
           AutoCleanup: 'false'
           CreateMajorTag: 'false'
           CreateMinorTag: 'false'
+          MajorLabels: release:major
+          MinorLabels: release:minor
           PatchLabels: release:patch
+          ConfigurationFile: >-
+            ${{ needs.Select.outputs.scenario == 'legacy-settings' && 'tests/config/legacy-auto-release.yml' || '.github/auto-release.yml' }}
           WhatIf: 'false'
+
+  Prerelease:
+    name: Publish from the open pull request
+    needs: [Select, CI, Gate]
+    if: ${{ needs.Gate.result == 'success' && needs.Select.outputs.scenario == 'legacy-prerelease' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out the verified pull request head
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ needs.Select.outputs.source }}
+          persist-credentials: false
+
+      - name: Check the open head and expected tag again
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_SOURCE: ${{ needs.Select.outputs.source }}
+          FIXTURE_CASE_ID: ${{ needs.Select.outputs.caseId }}
+          FIXTURE_SCENARIO: ${{ needs.Select.outputs.scenario }}
+          FIXTURE_BEFORE: ${{ needs.Gate.outputs.before }}
+          FIXTURE_EXPECTED_TAG: ${{ needs.Gate.outputs.expectedTag }}
+        run: ./tests/Invoke-LegacyFixture.ps1 -Stage Recheck
+
+      - name: Publish with the published legacy action
+        uses: PSModule/Release-GHRepository@750abed0ecab02394554b610dc3aa191e75e3248  # v2.0.3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          AutoCleanup: 'false'
+          CreateMajorTag: 'false'
+          CreateMinorTag: 'false'
 
   Verify:
     name: Verify the fixture result
-    needs: [Select, CI, Gate, Publish]
+    needs: [Select, CI, Gate, Publish, Prerelease]
     if: ${{ !cancelled() && needs.Select.result == 'success' && needs.Select.outputs.caseId != '' }}
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
       pull-requests: write
     steps:
-      - name: Check out the exact squash commit
+      - name: Check out the exact source commit
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
           ref: ${{ needs.Select.outputs.source }}
@@ -170,7 +239,9 @@ jobs:
           FIXTURE_SOURCE: ${{ needs.Select.outputs.source }}
           FIXTURE_BEFORE: ${{ needs.Gate.outputs.before }}
           FIXTURE_EXPECTED_TAG: ${{ needs.Gate.outputs.expectedTag }}
+          FIXTURE_DUPLICATE_TAG: ${{ needs.Gate.outputs.duplicateTag }}
           FIXTURE_CI: ${{ needs.CI.result }}
           FIXTURE_TESTED_SHA: ${{ needs.CI.outputs.testedSha }}
-          FIXTURE_PUBLISH: ${{ needs.Publish.result }}
+          FIXTURE_PUBLISH: ${{ needs.Select.outputs.scenario == 'legacy-prerelease' && needs.Prerelease.result || needs.Publish.outputs.outcome }}
+          FIXTURE_PUBLISH_JOB: ${{ needs.Select.outputs.scenario == 'legacy-prerelease' && needs.Prerelease.result || needs.Publish.result }}
         run: ./tests/Invoke-LegacyFixture.ps1 -Stage Verify

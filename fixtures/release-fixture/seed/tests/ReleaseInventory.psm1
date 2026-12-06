@@ -37,7 +37,7 @@ function Get-ReleaseInventoryFingerprint {
 function Assert-ReleaseInventory {
     <#
     .SYNOPSIS
-    Verifies that only the expected stable release and exact tag were added.
+    Verifies that only the expected release and exact tag were added.
     #>
     [CmdletBinding()]
     param(
@@ -50,7 +50,9 @@ function Assert-ReleaseInventory {
         [Parameter(Mandatory)]
         [string] $Source,
 
-        [string] $ExpectedTag
+        [string] $ExpectedTag,
+
+        [switch] $Prerelease
     )
 
     if ($ExpectedTag) {
@@ -61,8 +63,9 @@ function Assert-ReleaseInventory {
 
         $releases = @($After.releases | Where-Object tag -CEQ $ExpectedTag)
         if ($releases.Count -ne 1 -or $releases[0].id -le 0 -or
-            $releases[0].draft -ne $false -or $releases[0].prerelease -ne $false) {
-            throw "Expected one stable release record for [$ExpectedTag]."
+            $releases[0].draft -ne $false -or $releases[0].prerelease -ne [bool] $Prerelease) {
+            $recordKind = $Prerelease ? 'prerelease' : 'stable release'
+            throw "Expected one $recordKind record for [$ExpectedTag]."
         }
 
         $After = @{

@@ -22,10 +22,12 @@ function Get-ReleaseFixtureCase {
         [System.Collections.IDictionary[]] $PullRequests
     )
 
-    $associated = @($PullRequests | Where-Object {
-        $_.base.ref -ceq 'main' -and $_.base.repo.id -eq 1477027955 -and $_.head.repo.id -eq 1477027955 -and
-        ($EventName -ceq 'pull_request' -or ($_.merged_at -and $_.merge_commit_sha -ceq $Source))
-    })
+    $associated = @(
+        $PullRequests | Where-Object {
+            $_.base.ref -ceq 'main' -and $_.base.repo.id -eq 1477027955 -and $_.head.repo.id -eq 1477027955 -and
+            ($EventName -ceq 'pull_request' -or ($_.merged_at -and $_.merge_commit_sha -ceq $Source))
+        }
+    )
     if ($associated.Count -eq 0) { return }
     if ($associated.Count -ne 1) { throw 'Expected one fixture pull request for the run commit.' }
 
@@ -52,15 +54,22 @@ function Get-ReleaseFixtureCase {
     if ($contract.schema -ne 2 -or $contract.scenarios -isnot [System.Collections.IDictionary]) {
         throw 'The fixture contract must define schema 2 scenarios.'
     }
-    if ($case -isnot [System.Collections.IDictionary] -or $case.Count -ne 2 -or
-        $case.scenario -isnot [string] -or $case.scenario -cnotin $contract.scenarios.Keys) {
+    if ($case -isnot [System.Collections.IDictionary] -or $case.Count -ne 2 -or $case.scenario -isnot [string]) {
         throw "Case [$caseId] must contain a supported scenario and a candidate SHA."
     }
     if ($case.candidate -isnot [string] -or $case.candidate -cnotmatch '\A[0-9a-f]{40}\z' -or $case.candidate -ceq ('0' * 40)) {
         throw "Case [$caseId] must pin a full lowercase candidate SHA."
     }
     # The published legacy action has no Mode or plan inputs. Legacy-Release-Test.yml owns these cases.
-    if ($case.candidate -ceq '750abed0ecab02394554b610dc3aa191e75e3248') { return }
+    if ($case.candidate -ceq '750abed0ecab02394554b610dc3aa191e75e3248') {
+        if ($case.scenario -cne 'one-step' -and $case.scenario -cnotin $contract.legacyScenarios.Keys) {
+            throw "Case [$caseId] must name a supported legacy scenario."
+        }
+        return
+    }
+    if ($case.scenario -cnotin $contract.scenarios.Keys) {
+        throw "Case [$caseId] must name a supported candidate scenario."
+    }
     if ($EventName -ceq 'push' -and $case.scenario -ceq 'missing-decision') {
         throw 'Close the missing-decision pull request without merging it.'
     }

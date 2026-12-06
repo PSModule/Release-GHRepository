@@ -40,6 +40,20 @@ Describe 'The release fixture inventory oracle' {
             Should -Throw '*tested commit*'
     }
 
+    It 'requires one prerelease record and its exact head tag, without changing the stable inventory' {
+        $tag = 'v0.0.2-releasefixture12.1'
+        $release = @{ tag = $tag; id = 2; draft = $false; prerelease = $true }
+        $after = @{
+            tags     = $before.tags + @{ name = $tag; sha = $testedSource }
+            releases = $before.releases + $release
+        }
+        { Assert-ReleaseInventory -Before $fingerprint -After $after -Source $testedSource -ExpectedTag $tag -Prerelease } |
+            Should -Not -Throw
+        $release.prerelease = $false
+        { Assert-ReleaseInventory -Before $fingerprint -After $after -Source $testedSource -ExpectedTag $tag -Prerelease } |
+            Should -Throw '*prerelease record*'
+    }
+
     It 'rejects a reserved tag without a stable release record' {
         $after = @{ tags = $before.tags + @{ name = 'v0.0.2'; sha = $testedSource }; releases = $before.releases }
         { Assert-ReleaseInventory -Before $fingerprint -After $after -Source $testedSource -ExpectedTag 'v0.0.2' } |

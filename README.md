@@ -367,6 +367,12 @@ Invoke-Pester -Path .\tests
 The tests run the settings and version code. They simulate GitHub responses and prevent repository writes.
 The caller job runs the composite action with `WhatIf: true`. These checks do not verify live publication or concurrent release runs.
 
+## Fixture maintenance
+
+The [fixture lifecycle](docs/Fixture-Test.md#run-the-full-fixture-lifecycle) runs the published action against a dedicated test
+repository. The producer installs the test files for each batch, runs the scenarios, and resets the fixture to its README-only
+state after it saves the evidence. This does not change the release action or its `AutoCleanup` setting.
+
 [automation-labels]: https://msx.no/docs/Ways-of-Working/Automation-Labels/#namespacing
 [release-decision-check]: https://msx.no/docs/Capabilities/release-management/design/#required-pre-merge-decision-check
 [fork-prerelease]: https://msx.no/docs/Capabilities/release-management/design/#prerelease-a-fork-contribution

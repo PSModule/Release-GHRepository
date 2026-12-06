@@ -7,8 +7,9 @@ permissions: {}
 
 jobs:
   FixtureDriver:
-    name: Fixture driver unit tests
+    name: Verify the fixture driver
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
@@ -17,6 +18,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test the fixture driver without credentials
-        shell: pwsh
-        run: Invoke-Pester -CI -Path ./tests/ReleaseFixture.Tests.ps1, ./tests/ReleaseFixturePair.Tests.ps1, ./tests/ReleaseFixtureMerge.Tests.ps1
+      - name: Test the fixture driver and guarded reset
+        uses: PSModule/Invoke-Pester@4ff33199141fdf22568990b6107fe3148ae93a1c # v5.1.0
+        with:
+          Path: tests
+          Version: 6.1.0
