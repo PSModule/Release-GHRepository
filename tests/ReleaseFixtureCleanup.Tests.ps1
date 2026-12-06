@@ -1,0 +1,340 @@
+#Requires -Version 7.4
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '6.1.0'; MaximumVersion = '6.*' }
+
+BeforeAll {
+    $root = Split-Path -Path $PSScriptRoot -Parent
+    Import-Module -Name (Join-Path -Path $root -ChildPath '.github' -AdditionalChildPath 'scripts', 'ReleaseFixture.psm1') -Force
+    $api = '/repos/PSModule/Release-GHRepository-Test'
+    $script:producerApi = '/repos/PSModule/Release-GHRepository'
+    $fixtureUrl = 'https://github.com/PSModule/Release-GHRepository-Test'
+    $repository = @{ id = 1477027955; full_name = 'PSModule/Release-GHRepository-Test'; default_branch = 'main' }
+    $script:baselineSha = '85c5a611586dfaba8d646de475db82468b952048'
+    $legacySha = '750abed0ecab02394554b610dc3aa191e75e3248'
+    $candidateSha = 'a' * 40
+    $main = 'b' * 40
+    $seedTree = @(git -C $root ls-tree -r 'HEAD:fixtures/release-fixture/seed' | ForEach-Object {
+            $metadata, $path = $_ -split "`t", 2
+            $mode, $type, $sha = $metadata -split ' '
+            @{ path = $path; mode = $mode; type = $type; sha = $sha }
+        })
+    if ($LASTEXITCODE -ne 0 -or $seedTree.Count -eq 0) { throw 'The committed fixture seed is required for this test.' }
+
+    $script:originalFixtureToken = $env:GH_TOKEN
+    $script:originalReadToken = $env:RELEASE_FIXTURE_READ_TOKEN
+    $env:GH_TOKEN = 'fixture-test-token'
+    $env:RELEASE_FIXTURE_READ_TOKEN = 'producer-test-token'
+
+    function Add-TestFixtureCase {
+        <#
+            .SYNOPSIS
+            Add a completed fixture case to the simulated GitHub responses.
+        #>
+        param(
+            [int] $Number,
+            [string] $Scenario = 'one-step',
+            [string] $Candidate = $candidateSha,
+            [string] $Tag,
+            [long] $ReleaseId,
+            [string] $Parent = ('c' * 40)
+        )
+
+        $head = '{0:x40}' -f $Number
+        $prerelease = $Scenario -ceq 'legacy-prerelease'
+        $source = if ($prerelease) { $head } else { '{0:x40}' -f (100 + $Number) }
+        $id = "50$Number-1"
+        $path = "tests/cases/$id.json"
+        $branch = "release-fixture/$id"
+        $legacy = $Candidate -ceq $legacySha
+        $eventName = if ($legacy) { 'pull_request' } else { 'push' }
+        $activity = if ($prerelease) { 'labeled' } elseif ($legacy) { 'closed' }
+        $workflow = if ($legacy) { 'Legacy-Release-Test.yml' } else { 'Release-Test.yml' }
+        $runId = 1000 + $Number
+
+        $pull = @{
+            number = $Number; state = 'closed'; merged = -not $prerelease; commits = 1
+            user       = @{ id = 314722336; login = 'psmodule-s-shelly[bot]'; type = 'Bot' }
+            head       = @{ ref = $branch; sha = $head; repo = $repository }
+            base       = @{ ref = 'main'; repo = $repository }
+            labels     = if ($prerelease) { @(@{ name = 'prerelease' }) } else { @() }
+            created_at = '2026-11-01T09:00:00Z'
+            closed_at  = '2026-11-01T10:00:00Z'
+        }
+        $state.get["$api/pulls/$Number"] = $pull
+        $state.get["$api/issues/$Number/timeline"] = @(@{ event = 'merged'; commit_id = $source })
+        $state.get["$api/commits/$source"] = @{
+            sha = $source; parents = @(@{ sha = $Parent }); files = @(@{ filename = $path; status = 'added' })
+        }
+        $json = ConvertTo-Json -InputObject @{ candidate = $Candidate; scenario = $Scenario } -Compress
+        $file = @{ type = 'file'; encoding = 'base64'; content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)) }
+        $state.get["$api/contents/${path}?ref=$head"] = $file
+        $state.get["$api/contents/${path}?ref=$source"] = $file
+        $report = @{
+            schema = 2; caseId = $id; candidate = $Candidate; scenario = $Scenario; event = $eventName; activity = $activity
+            head = $head; source = $source; testedSource = $source; attempt = '1'; run = "$fixtureUrl/actions/runs/$runId"
+            verified = $true; oracle = 'success'; ci = 'success'
+            publish = if ($Scenario -ceq 'legacy-auto-off') { 'failure' } else { 'success' }
+            tag     = if ($Tag) { $Tag }
+            version = $Tag -creplace '\Av', ''
+        }
+        $comment = @{
+            id = (2000 + $Number); user = @{ id = 41898282; login = 'github-actions[bot]'; type = 'Bot' }
+            issue_url = "https://api.github.com$api/issues/$Number"
+            html_url  = "$fixtureUrl/pull/$Number#issuecomment-$($Number + 2000)"
+            body      = @('<!-- release-fixture-result -->', '```json', (ConvertTo-Json -InputObject $report -Compress), '```') -join "`n"
+        }
+        $state.get["$api/issues/$Number/comments"] = @($comment)
+        $state.get["$api/actions/runs/$runId"] = @{
+            id = $runId; html_url = $report.run; run_attempt = 1; status = 'completed'; conclusion = 'success'; event = $eventName
+            path = ".github/workflows/$workflow"; repository = $repository; head_repository = $repository
+            head_branch = if ($legacy) { $branch } else { 'main' }
+            head_sha    = if ($legacy) { $head } else { $source }
+        }
+        if ($Tag) {
+            $state.releases.Add(@{ id = $ReleaseId; tag_name = $Tag; draft = $false; prerelease = $prerelease; immutable = $false; assets = @() })
+            $state.tags.Add(@{ ref = "refs/tags/$Tag"; object = @{ type = 'commit'; sha = $source } })
+        }
+        @{ pullRequest = $Number; candidate = $Candidate; releaseId = if ($Tag) { $ReleaseId } }
+    }
+
+    function Save-TestBatch {
+        <#
+            .SYNOPSIS
+            Write the recorded batch to the test drive.
+        #>
+        param([hashtable[]] $Cases)
+
+        ConvertTo-Json -InputObject @{ main = $main; cases = $Cases } -Depth 5 | Set-Content -LiteralPath $state.batchPath
+    }
+}
+
+AfterAll {
+    $env:GH_TOKEN = $originalFixtureToken
+    $env:RELEASE_FIXTURE_READ_TOKEN = $originalReadToken
+}
+
+Describe 'The static release fixture cleanup' {
+    BeforeEach {
+        $evidencePath = Join-Path -Path $TestDrive -ChildPath ([IO.Path]::GetRandomFileName())
+        $state = @{
+            batchPath = Join-Path -Path $TestDrive -ChildPath 'batch.json'
+            get       = @{
+                $api                                           = $repository.Clone()
+                "$api/git/ref/heads/main"                      = @{ ref = 'refs/heads/main'; object = @{ type = 'commit'; sha = $main } }
+                "$api/pulls?state=open"                        = @()
+                "$api/git/matching-refs/heads/release-fixture" = @()
+            }
+            releases  = [System.Collections.Generic.List[object]]::new()
+            tags      = [System.Collections.Generic.List[object]]::new()
+            writes    = [System.Collections.Generic.List[string]]::new()
+            retag     = $false
+            startRun  = $false
+        }
+        $state.releases.Add(@{ id = 469899766; tag_name = 'v0.0.1'; draft = $false; prerelease = $false; immutable = $false; assets = @() })
+        $state.tags.Add(@{ ref = 'refs/tags/v0.0.1'; object = @{ type = 'commit'; sha = $baselineSha } })
+        $cases = @(
+            Add-TestFixtureCase -Number 31 -Tag 'v0.0.2' -ReleaseId 401
+            Add-TestFixtureCase -Number 32 -Scenario 'legacy-prerelease' -Candidate $legacySha `
+                -Tag 'v0.0.3-releasefixture50321.1' -ReleaseId 402
+            Add-TestFixtureCase -Number 33 -Scenario 'legacy-no-release' -Candidate $legacySha
+        )
+        Save-TestBatch -Cases $cases
+
+        # The HTTP boundary is simulated so even the apply path cannot write to GitHub.
+        Mock -CommandName Invoke-WebRequest -ModuleName ReleaseFixture -MockWith {
+            $endpoint = $Uri.PathAndQuery -creplace '[?&]per_page=100&page=1\z', ''
+            $response = if ($Method -ceq 'DELETE') {
+                if ($state.writes.Count -eq 0) {
+                    $archive = [IO.File]::ReadAllText($evidencePath) | ConvertFrom-Json -AsHashtable
+                    if ($archive.main -cne $main -or $archive.remove.Count -ne 2 -or $archive.cases.Count -ne 3) {
+                        throw 'An API write started before the complete evidence was saved.'
+                    }
+                }
+                $state.writes.Add($endpoint)
+                if ($endpoint -cmatch "\A$api/releases/([0-9]+)\z") {
+                    $id = [long] $Matches[1]
+                    $null = $state.releases.RemoveAll({ param($release) $release.id -eq $id })
+                    if ($state.retag) { $state.tags[1].object.sha = 'f' * 40 }
+                    if ($state.startRun) {
+                        $state.get["$api/actions/runs?status=in_progress&per_page=1"] = @{
+                            total_count = 1; workflow_runs = @(@{ id = 1; status = 'in_progress' })
+                        }
+                    }
+                } elseif ($endpoint -cmatch "\A$api/git/refs/(tags/.+)\z") {
+                    $ref = "refs/$($Matches[1])"
+                    $null = $state.tags.RemoveAll({ param($tag) $tag.ref -ceq $ref })
+                } else {
+                    throw "Unexpected DELETE: $endpoint"
+                }
+                return @{ StatusCode = 204; Content = '' }
+            } elseif ($Method -cne 'GET') {
+                throw "Unexpected method: $Method $endpoint"
+            } elseif ($state.get.ContainsKey($endpoint)) {
+                Write-Output -InputObject $state.get[$endpoint] -NoEnumerate
+            } elseif ($endpoint -ceq "$api/releases") {
+                Write-Output -InputObject $state.releases.ToArray() -NoEnumerate
+            } elseif ($endpoint -ceq "$api/git/matching-refs/tags") {
+                Write-Output -InputObject $state.tags.ToArray() -NoEnumerate
+            } elseif ($endpoint -cmatch '\A.+/actions/(?:workflows/[^/]+/)?runs\?status=[a-z_]+&per_page=1\z') {
+                @{ total_count = 0; workflow_runs = @() }
+            } elseif ($endpoint -cmatch "\A$api/git/trees/[0-9a-f]{40}\?recursive=1\z") {
+                @{ truncated = $false; tree = $seedTree }
+            } else {
+                throw "Unexpected GET: $endpoint"
+            }
+            @{ StatusCode = 200; Content = ConvertTo-Json -InputObject $response -Depth 20 -Compress }
+        }
+    }
+
+    It 'previews only exact verified release/tag pairs and writes nothing, even with Apply and WhatIf' {
+        $preview = Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath
+        $preview.remove.releaseId | Should -Be @(401, 402)
+        $preview.remove.tag | Should -Be @('v0.0.2', 'v0.0.3-releasefixture50321.1')
+        $preview.remove.commit | Should -Be @('0000000000000000000000000000000000000083', '0000000000000000000000000000000000000020')
+        $preview.cases[2].report.tag | Should -BeNullOrEmpty
+        $null = Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath -Apply -EvidencePath $evidencePath -WhatIf
+        $state.writes.Count | Should -Be 0
+        Test-Path -LiteralPath $evidencePath | Should -BeFalse
+    }
+
+    It 'allows unrelated open pull requests without touching them' {
+        $state.get["$api/pulls?state=open"] = @(@{ number = 99; head = @{ ref = 'dependabot/github_actions/actions/checkout-7.0.1' } })
+        (Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath).remove.Count | Should -Be 2
+        $state.writes.Count | Should -Be 0
+    }
+
+    It 'archives evidence first, removes only the two approved pairs, and preserves the baseline and main' {
+        $null = Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath -Apply -EvidencePath $evidencePath -Confirm:$false
+        $state.writes.ToArray() | Should -Be @(
+            "$api/releases/401", "$api/git/refs/tags/v0.0.2"
+            "$api/releases/402", "$api/git/refs/tags/v0.0.3-releasefixture50321.1"
+        )
+        $saved = Get-Content -LiteralPath $evidencePath -Raw | ConvertFrom-Json -AsHashtable
+        $saved.main | Should -BeExactly $main
+        $saved.cases[0].report.run | Should -BeExactly "$fixtureUrl/actions/runs/1031"
+        $saved.cases[1].comment.body | Should -Match 'release-fixture-result'
+        $saved.inventory.releases.id | Should -Be @(469899766, 401, 402)
+        $state.releases.id | Should -Be 469899766
+        $state.tags.ref | Should -BeExactly 'refs/tags/v0.0.1'
+        $state.tags[0].object.sha | Should -BeExactly $baselineSha
+    }
+
+    It 'rejects <case> during apply before the first deletion' -ForEach @(
+        @{ case = 'a different repository ID'; message = '*repository identity*'; change = { $state.get[$api].id = 123 } }
+        @{ case = 'a different main commit'; message = '*main*'; change = { $state.get["$api/git/ref/heads/main"].object.sha = 'e' * 40 } }
+        @{
+            case   = 'an open fixture case'; message = '*open*pull request*'
+            change = { $state.get["$api/pulls?state=open"] = @(@{ number = 99; head = @{ ref = 'release-fixture/123-1' } }) }
+        }
+        @{
+            case   = 'an in-progress fixture run'; message = '*active*in_progress*'
+            change = {
+                $state.get["$api/actions/runs?status=in_progress&per_page=1"] = @{
+                    total_count = 1; workflow_runs = @(@{ id = 1; status = 'in_progress' })
+                }
+            }
+        }
+        @{
+            case = 'a queued producer fixture workflow'; message = '*active*queued*'
+            change = {
+                $state.get["$script:producerApi/actions/workflows/Fixture-Test.yml/runs?status=queued&per_page=1"] = @{
+                    total_count = 1; workflow_runs = @(@{ id = 1; status = 'queued' })
+                }
+            }
+        }
+        @{
+            case = 'an orphan case branch'; message = '*case ref*'
+            change = {
+                $state.get["$api/git/matching-refs/heads/release-fixture"] =
+                @(@{ ref = 'refs/heads/release-fixture/999-1'; object = @{ type = 'commit'; sha = ('e' * 40) } })
+                $state.get["$api/pulls?state=closed&head=PSModule%3Arelease-fixture%2F999-1"] = @()
+            }
+        }
+        @{
+            case = 'an unverified report'; message = '*report must be verified*'
+            change = {
+                $comments = $state.get["$api/issues/31/comments"]
+                $comments[0].body = $comments[0].body.Replace('"verified":true', '"verified":false')
+            }
+        }
+        @{
+            case = 'a report run from the wrong workflow'; message = '*workflow run*'
+            change = { $state.get["$api/actions/runs/1031"].path = '.github/workflows/other.yml' }
+        }
+        @{ case = 'a recreated release with the same tag'; message = '*release*401*'; change = { $state.releases[1].id = 900 } }
+        @{ case = 'an immutable release late in the batch'; message = '*immutable*'; change = { $state.releases[2].immutable = $true } }
+        @{
+            case = 'the protected release ID as a batch target'; message = '*protected*'
+            change = {
+                $cases[0].releaseId = 469899766
+                Save-TestBatch -Cases $cases
+            }
+        }
+        @{ case = 'a moved historical tag'; message = '*refs/tags/v0.0.1*'; change = { $state.tags[0].object.sha = 'e' * 40 } }
+        @{
+            case = 'an unexpected tag ref'; message = '*tag*inventory*'
+            change = { $state.tags.Add(@{ ref = 'refs/tags/v0'; object = @{ type = 'commit'; sha = ('e' * 40) } }) }
+        }
+        @{
+            case = 'an existing evidence file'; message = '*already exists*'
+            change = { Set-Content -LiteralPath $evidencePath -Value 'Do not overwrite.' }
+        }
+    ) {
+        & $change
+        { Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath -Apply -EvidencePath $evidencePath -Confirm:$false } |
+            Should -Throw -ExpectedMessage $message
+        $state.writes.Count | Should -Be 0
+    }
+
+    It 'stops before removing a tag when <drift> after its release was deleted' -ForEach @(
+        @{ drift = 'the tag moves'; trigger = 'retag'; message = '*refs/tags/v0.0.2*' }
+        @{ drift = 'a fixture run starts'; trigger = 'startRun'; message = '*active*in_progress*' }
+    ) {
+        $state[$trigger] = $true
+        { Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath -Apply -EvidencePath $evidencePath -Confirm:$false } |
+            Should -Throw -ExpectedMessage $message
+        $state.writes.ToArray() | Should -Be @("$api/releases/401")
+        Test-Path -LiteralPath $evidencePath -PathType Leaf | Should -BeTrue
+    }
+
+    It 'requires the initial matrix to include the verified current head of producer PR 109' {
+        $state.releases.RemoveRange(1, 2)
+        $state.tags.RemoveRange(1, 2)
+        $rollout = @(
+            Add-TestFixtureCase -Number 10 -Scenario 'legacy-no-release' -Candidate $legacySha
+            Add-TestFixtureCase -Number 11 -Scenario 'legacy-auto-off' -Candidate $legacySha
+            Add-TestFixtureCase -Number 12 -Scenario 'legacy-patch' -Candidate $legacySha -Tag 'v0.0.2' -ReleaseId 501
+            Add-TestFixtureCase -Number 13 -Scenario 'legacy-minor' -Candidate $legacySha -Tag 'v0.1.0' -ReleaseId 502
+            Add-TestFixtureCase -Number 14 -Scenario 'legacy-auto-on' -Candidate $legacySha -Tag 'v0.1.1' -ReleaseId 503
+            Add-TestFixtureCase -Number 15 -Scenario 'legacy-settings' -Candidate $legacySha -Tag 'v0.1.2' -ReleaseId 504
+            Add-TestFixtureCase -Number 16 -Scenario 'legacy-major' -Candidate $legacySha -Tag 'v1.0.0' -ReleaseId 505
+            Add-TestFixtureCase -Number 17 -Scenario 'legacy-prerelease' -Candidate $legacySha `
+                -Tag 'v1.0.1-releasefixture50171.1' -ReleaseId 506
+        )
+        $producer = @{ id = 42; full_name = 'PSModule/Release-GHRepository' }
+        $producerPullPath = "$script:producerApi/pulls/109"
+        $state.get[$producerPullPath] = @{
+            number = 109; state = 'open'; base = @{ repo = $producer; ref = 'main' }
+            head = @{ repo = $producer; sha = $candidateSha }
+        }
+        Save-TestBatch -Cases $rollout
+        { Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath } | Should -Throw -ExpectedMessage '*exact candidate*#109*'
+
+        $rollout += Add-TestFixtureCase -Number 18 -Tag 'v1.0.1' -ReleaseId 507 -Parent ('{0:x40}' -f 116)
+        $state.get["$api/pulls/18"].created_at = '2026-11-01T11:00:00Z'
+        Save-TestBatch -Cases $rollout
+        $state.get[$producerPullPath].head.sha = 'd' * 40
+        { Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath } | Should -Throw -ExpectedMessage '*exact candidate*#109*'
+
+        $state.get[$producerPullPath].head.sha = $candidateSha
+        $producerRunPath = "$script:producerApi/actions/runs/5018"
+        $state.get[$producerRunPath] = @{
+            id = 5018; run_attempt = 1; repository = $producer; head_branch = 'main'
+            path = '.github/workflows/Fixture-Test.yml'; event = 'workflow_dispatch'; status = 'completed'; conclusion = 'failure'
+        }
+        { Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath } | Should -Throw -ExpectedMessage '*successful manual Fixture Test*'
+
+        $state.get[$producerRunPath].conclusion = 'success'
+        (Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath).remove.Count | Should -Be 7
+        $state.writes.Count | Should -Be 0
+    }
+}

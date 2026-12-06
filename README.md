@@ -116,3 +116,8 @@ permissions:
   contents: write # Required to create releases
   pull-requests: write # Required to create comments on the PRs
 ```
+
+## Fixture maintenance
+
+Maintainers can [preview and reset the release inventory of the static test fixture](docs/Fixture-Test.md#clean-up-a-completed-batch).
+This procedure does not change the release action or its `AutoCleanup` setting.

@@ -248,7 +248,8 @@ original one-release inventory, not the later matrix inventory.
 
 The legacy scenarios run the published action at `750abed0ecab02394554b610dc3aa191e75e3248` in
 `PSModule/Release-GHRepository-Test`. They need an existing stable `v` release and its tag, not a completed pair.
-The new scenarios have not run live.
+The original eight cases passed in fixture pull requests 10 through 17. Keep their inventory until the
+[separate exact-candidate check](#test-the-exact-candidate-after-the-legacy-matrix) passes.
 
 Before the first dispatch:
 
@@ -303,7 +304,72 @@ Leave `fixture_pr` empty. Do not use **Fixture Pair Test** or reset the inventor
 The driver pins the open PR's exact head and computes the expected patch from the greatest stable release in the
 fixture at that time. The expected tag is not fixed at `v0.0.2`. Keep the exact candidate SHA, fixture PR, run URLs,
 tested squash, and verified release and tag target. If the producer PR head changes, test the new head before you use
-the result to enable automatic checks.
+the result to enable automatic checks or reset the original matrix inventory.
+
+## Clean up a completed batch
+
+Use the producer command only for `PSModule/Release-GHRepository-Test` (repository ID `1477027955`).
+It never deletes `v0.0.1` (release ID `469899766`, tag commit `85c5a611586dfaba8d646de475db82468b952048`).
+It removes only the verified release and tag pairs of the selected batch. It does not change branches, pull requests,
+workflows, permissions, or the legacy `AutoCleanup: false` setting. There is no automatic cleanup or new workflow.
+
+**Before the first reset:** Keep all six matrix releases and tags until the [exact `#109` check](#test-the-exact-candidate-after-the-legacy-matrix)
+passes. Include the eight legacy fixture pull requests (10 through 17) and the fixture pull request from that passing
+`one-step` run in the first batch. The command checks the current producer PR head, the successful manual producer run,
+and the candidate report and release on the legacy matrix inventory. Later batches do not depend on `#109`.
+
+1. Reserve exclusive use of the fixture. Finish every open fixture case and wait for all fixture runs and producer fixture workflows
+   to finish. Do not dispatch, rerun, update a candidate PR, merge into fixture `main`, or otherwise start fixture work during
+   cleanup. The producer workflow concurrency group does not cover the local command. GitHub cannot make a tag deletion
+   conditional on its SHA.
+2. Retain the completed producer and fixture run links and reports. Also retain logs needed to interpret results, such as the
+   legacy duplicate-release step log. Record each release ID when you verify that case; the report supplies its tag and tested
+   commit, not the ID. Do not replace a recorded ID with the ID of a recreated release. Record the fixture `main` SHA at the end of
+   the batch and include a case with `releaseId: null` for each verified no-write case.
+3. Set `RELEASE_FIXTURE_READ_TOKEN` to a credential that can read Actions runs in both public repositories and PR metadata in the
+   producer. Set `GH_TOKEN` to a fixture-scoped credential that can read its contents, releases, and PRs. For apply, use the
+   existing fixture-only Shelly token with `Contents: write` and pull request read access. Use a credential that can see drafts for
+   an authoritative preview, since GitHub only lists draft releases to users with push access. Do not change settings or permissions.
+4. Run the preview and review its `remove` list. With separate authorization to delete those exact pairs, run apply with a new
+   evidence file path. Use an operator-controlled location outside the fixture. Retain that file with the run evidence.
+
+Example `batch.json` structure (example values only):
+
+```json
+{
+  "main": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "cases": [
+    { "pullRequest": 31, "candidate": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "releaseId": 12345 },
+    { "pullRequest": 32, "candidate": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "releaseId": null }
+  ]
+}
+```
+
+From a trusted producer checkout that matches the deployed seed, in PowerShell 7.4 or later:
+
+```powershell
+Import-Module .\.github\scripts\ReleaseFixture.psm1
+$plan = Invoke-ReleaseFixtureCleanup -BatchPath .\batch.json
+$plan.remove
+
+# Run only with approval, while the fixture is still reserved.
+Invoke-ReleaseFixtureCleanup -BatchPath .\batch.json -Apply -EvidencePath $evidencePath
+```
+
+Preview does not write to GitHub or create a file. Apply saves the verified reports, original comments, and release and tag
+metadata before it sends a DELETE. The command rejects mismatched repository identity, seed, main, or report; active work;
+unexpected case branches or inventory; and removable releases that are draft, immutable, or have assets. The live tag must point
+directly to the tested commit. The command rechecks for active work and verifies the remaining inventory before each DELETE.
+It verifies the historical baseline at the end. GitHub deletes releases and tags separately. If a call fails after a deletion,
+stop and compare the remaining inventory with the saved evidence. Do not rerun an unchanged batch or delete the remaining objects
+by tag pattern.
+
+The credential-free local tests simulate the GitHub HTTP boundary. They do not exercise GitHub's DELETE permissions or
+the live removal of a release or tag:
+
+```powershell
+Invoke-Pester -Path .\tests\ReleaseFixtureCleanup.Tests.ps1
+```
 
 ## Check historical evidence without writing to the fixture
 

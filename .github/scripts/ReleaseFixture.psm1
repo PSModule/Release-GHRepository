@@ -11,6 +11,9 @@ $fixtureId = 1477027955
 $fixtureUrl = "https://github.com/$fixtureRepo"
 $legacyBaseline = '750abed0ecab02394554b610dc3aa191e75e3248'
 $legacyWorkflowPath = '.github/workflows/Legacy-Release-Test.yml'
+Set-Variable -Name historicalTag -Value 'v0.0.1' -Option ReadOnly
+Set-Variable -Name historicalReleaseId -Value 469899766L -Option ReadOnly
+Set-Variable -Name historicalCommit -Value '85c5a611586dfaba8d646de475db82468b952048' -Option ReadOnly
 # The producer repository owns the trusted fixture files. Fixture main must match this seed before the driver writes a case.
 $seedRoot = Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath '..', 'fixtures', 'release-fixture', 'seed'
 $casePathPattern = '\Atests/cases/[1-9][0-9]*-[1-9][0-9]*\.json\z'
@@ -97,7 +100,7 @@ function Invoke-ReleaseFixtureRequest {
         [string] $TokenVariable = 'GH_TOKEN',
 
         [Parameter()]
-        [ValidateSet('GET', 'POST', 'PUT', 'PATCH')]
+        [ValidateSet('GET', 'POST', 'PUT', 'PATCH', 'DELETE')]
         [string] $Method = 'GET',
 
         [Parameter()]
@@ -110,6 +113,17 @@ function Invoke-ReleaseFixtureRequest {
         [Parameter()]
         [switch] $Anonymous
     )
+
+    $delete = $Method -ieq 'DELETE'
+    if ($delete) {
+        $api = [regex]::Escape($fixtureApi)
+        $tag = "$versionCore(?:-releasefixture[1-9][0-9]*\.1)?"
+        if ($Anonymous -or $Paged -or $null -ne $Body -or $TokenVariable -cne 'GH_TOKEN' -or
+            $Path -cnotmatch "\A$api/(?:releases/[1-9][0-9]*|git/refs/tags/$tag)\z" -or
+            $Path -cin "$fixtureApi/releases/$historicalReleaseId", "$fixtureApi/git/refs/tags/$historicalTag") {
+            throw "Refusing DELETE outside the removable fixture release and tag paths: $Path"
+        }
+    }
 
     $headers = @{
         Accept                 = 'application/vnd.github+json'
@@ -149,6 +163,7 @@ function Invoke-ReleaseFixtureRequest {
     }
 
     $page = 1
+    $success = if ($delete) { 204 } else { 200, 201 }
     $uri = "https://api.github.com$Path"
     $separator = '?'
     if ($Path.Contains('?')) {
@@ -160,8 +175,11 @@ function Invoke-ReleaseFixtureRequest {
             $request.Uri += "${separator}per_page=100&page=$page"
         }
         $response = Invoke-WebRequest @request
-        if ([int] $response.StatusCode -notin 200, 201) {
+        if ([int] $response.StatusCode -notin $success) {
             throw "GitHub API $Method $Path returned HTTP $($response.StatusCode)."
+        }
+        if ($delete) {
+            return
         }
 
         $data = ConvertFrom-Json -InputObject $response.Content -AsHashtable -NoEnumerate
@@ -869,7 +887,7 @@ function Find-ReleaseFixtureReport {
         .SYNOPSIS
         Select and validate the latest bot report bound to the exact fixture case.
     #>
-    [OutputType([System.Collections.IDictionary])]
+    [OutputType([System.Collections.IDictionary], [hashtable])]
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
@@ -877,7 +895,11 @@ function Find-ReleaseFixtureReport {
         [object[]] $Comments,
 
         [Parameter(Mandatory)]
-        [System.Collections.IDictionary] $Case
+        [System.Collections.IDictionary] $Case,
+
+        # Include the original GitHub comment in retained cleanup evidence.
+        [Parameter()]
+        [switch] $IncludeComment
     )
 
     $laneInfo = Get-ReleaseFixtureLane -Name ($Case['lane'] ?? 'Candidate')
@@ -951,6 +973,9 @@ function Find-ReleaseFixtureReport {
             }
         } elseif (-not $report.Contains('tag') -or $null -ne $tag) {
             throw "A non-publishing fixture report must have a null tag. See $run."
+        }
+        if ($IncludeComment) {
+            return @{ report = $report; comment = $Comments[$index] }
         }
         $report
         return
@@ -1802,7 +1827,417 @@ function Invoke-ReleaseFixturePair {
     Get-ReleaseFixturePairEvidence -LegacyPullRequest $LegacyPullRequest -CandidatePullRequest $candidatePullRequest
 }
 
+function Get-ReleaseFixtureCleanupCase {
+    <#
+        .SYNOPSIS
+        Recover a closed case and verify the origin and completion of its report.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Entry
+    )
+
+    $number = $Entry.pullRequest
+    $lane = $Entry.candidate -ceq $legacyBaseline ? 'Legacy' : 'Candidate'
+    $pull = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/pulls/$number"
+    if ($pull.number -ne $number -or $pull.state -cne 'closed' -or $pull.merged -isnot [bool] -or
+        -not (Test-ReleaseFixturePullRequest -PullRequest $pull -Lane $lane)) {
+        throw "Expected a closed same-repository fixture pull request from Shelly: $fixtureUrl/pull/$number"
+    }
+
+    if ($pull.merged) {
+        $case = Get-MergedReleaseFixtureCase -PullRequest $number -Lane $lane
+        if ($case.head -cne $pull.head.sha -or $case.parent -cnotmatch $shaPattern) {
+            throw "The recovered squash or head changed for $($case.url)."
+        }
+        $trustedSource = $case.source
+    } else {
+        $ref = [regex]::Match($pull.head.ref, '\Arelease-fixture/([1-9][0-9]*-[1-9][0-9]*)\z')
+        $head = $pull.head.sha
+        if (-not $ref.Success -or $head -cnotmatch $shaPattern -or $pull.commits -ne 1) {
+            throw "Expected one commit on a fixture case branch for pull request #$number."
+        }
+        $caseId = $ref.Groups[1].Value
+        $path = "tests/cases/$caseId.json"
+        $commit = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/commits/$head"
+        if ($commit.sha -cne $head -or $commit.parents.Count -ne 1 -or $commit.parents[0].sha -cnotmatch $shaPattern -or
+            $commit.files.Count -ne 1 -or $commit.files[0].filename -cne $path -or $commit.files[0].status -cne 'added') {
+            throw "Expected $head to add only $path for fixture pull request #$number."
+        }
+        $payload = Get-ReleaseFixtureJson -Path $path -Commit $head -Lane $lane
+        $scenario = 'missing-decision'
+        $activity = 'opened'
+        $label = ''
+        if ($lane -ceq 'Legacy') {
+            $scenario = 'legacy-prerelease'
+            $activity = 'labeled'
+            $label = 'prerelease'
+        }
+        $labels = @($pull.labels | ForEach-Object { $_['name'] })
+        if ($payload.Count -ne 2 -or $payload['scenario'] -cne $scenario -or ($labels -join ' ') -cne $label) {
+            throw "Fixture pull request #$number does not match the $scenario case that can close without merging."
+        }
+        $case = @{
+            lane = $lane; number = $number; url = "$fixtureUrl/pull/$number"; caseId = $caseId; candidate = $payload['candidate']
+            scenario = $scenario; event = 'pull_request'; activity = $activity; head = $head; source = $head
+        }
+        $trustedSource = $head
+    }
+    if ($case.candidate -isnot [string] -or $case.candidate -cne $Entry.candidate) {
+        throw "The producer SHA for $($case.url) does not match the batch."
+    }
+    Assert-ReleaseFixtureSeed -Main $trustedSource -Lane $lane
+
+    $comments = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/issues/$number/comments" -Paged)
+    $evidence = Find-ReleaseFixtureReport -Comments $comments -Case $case -IncludeComment
+    if ($null -eq $evidence -or $evidence.comment['id'] -notmatch '\A[1-9][0-9]*\z' -or
+        $evidence.comment['issue_url'] -cne "https://api.github.com$fixtureApi/issues/$number" -or
+        $evidence.report['attempt'] -cnotmatch '\A[1-9][0-9]*\z') {
+        throw "No verified report with a run attempt was found on $($case.url)."
+    }
+
+    $report = $evidence.report
+    $runId = $report.run.Substring($report.run.LastIndexOf('/') + 1)
+    $run = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/actions/runs/$runId" -TokenVariable 'RELEASE_FIXTURE_READ_TOKEN'
+    $workflowPath = $lane -ceq 'Legacy' ? $legacyWorkflowPath : $prWorkflowPath
+    $runSha = $case.event -ceq 'push' ? $case.source : $case.head
+    $runBranch = $case.event -ceq 'push' ? 'main' : $pull.head.ref
+    if ($run['id'] -ne $runId -or $run['html_url'] -cne $report.run -or $run['run_attempt'] -ne $report.attempt -or
+        $run['status'] -cne 'completed' -or $run['path'] -cne $workflowPath -or $run['event'] -cne $case.event -or
+        $run['head_sha'] -cne $runSha -or $run['head_branch'] -cne $runBranch -or
+        $run['repository']?['id'] -ne $fixtureId -or $run['head_repository']?['id'] -ne $fixtureId) {
+        throw "The report does not match a completed fixture workflow run and attempt: $($report.run)"
+    }
+    if ($null -ne $report.tag) {
+        if ($report.tag -ceq $historicalTag -or $null -eq $Entry.releaseId -or $run['conclusion'] -cne 'success' -or
+            $report['ci'] -cne 'success' -or $report['publish'] -cne 'success' -or
+            ($lane -ceq 'Candidate' -and $report.tag -cne "v$($report['version'])")) {
+            throw "Expected a successful, removable publication and a recorded release ID for $($case.url)."
+        }
+    } elseif ($null -ne $Entry.releaseId) {
+        throw "Fixture pull request #$number did not publish a release. Its batch release ID must be null."
+    }
+
+    @{
+        case      = $case
+        report    = $report
+        comment   = $evidence.comment
+        releaseId = $Entry.releaseId
+        createdAt = $pull['created_at']
+        closedAt  = $pull['closed_at']
+    }
+}
+
+function Assert-NoOpenReleaseFixtureCase {
+    <#
+        .SYNOPSIS
+        Require every fixture case pull request to be closed.
+    #>
+    [CmdletBinding()]
+    param()
+
+    $open = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/pulls?state=open" -Paged |
+            Where-Object { $_.head.ref -like 'release-fixture/*' })
+    if ($open.Count -ne 0) {
+        throw "Finish or close open fixture case pull requests before cleanup: $($open.number -join ', ')."
+    }
+}
+
+function Assert-ReleaseFixtureCleanupIdle {
+    <#
+        .SYNOPSIS
+        Refuse cleanup while a fixture case, producer writer, or fixture workflow can still change the inventory.
+    #>
+    [CmdletBinding()]
+    param()
+
+    Assert-NoOpenReleaseFixtureCase
+    foreach ($ref in (Invoke-ReleaseFixtureRequest -Path "$fixtureApi/git/matching-refs/heads/release-fixture" -Paged)) {
+        $refName = [regex]::Match($ref.ref, '\Arefs/heads/(release-fixture/[1-9][0-9]*-[1-9][0-9]*)\z')
+        if (-not $refName.Success -or $ref.object.type -cne 'commit' -or $ref.object.sha -cnotmatch $shaPattern) {
+            throw "Unexpected fixture case ref: $($ref.ref)"
+        }
+        $branch = $refName.Groups[1].Value
+        $head = [uri]::EscapeDataString("PSModule:$branch")
+        $closed = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/pulls?state=closed&head=$head" -Paged | Where-Object {
+                $_.state -ceq 'closed' -and $_.head.ref -ceq $branch -and $_.head.sha -ceq $ref.object.sha -and
+                (Test-ReleaseFixturePullRequest -PullRequest $_)
+            })
+        if ($closed.Count -ne 1) {
+            throw "Fixture case ref $($ref.ref) must match one closed pull request at its exact head."
+        }
+    }
+
+    $runsPaths = @(
+        "$fixtureApi/actions/runs"
+        "$producerApi/actions/workflows/Fixture-Test.yml/runs"
+        "$producerApi/actions/workflows/Fixture-Pair-Test.yml/runs"
+        "$producerApi/actions/workflows/Fixture-Candidate-Request.yml/runs"
+    )
+    foreach ($runsPath in $runsPaths) {
+        foreach ($status in 'queued', 'in_progress', 'requested', 'waiting', 'pending') {
+            $path = "${runsPath}?status=$status&per_page=1"
+            $runs = Invoke-ReleaseFixtureRequest -Path $path -TokenVariable 'RELEASE_FIXTURE_READ_TOKEN'
+            if ($runs['total_count'] -isnot [long] -or $runs['workflow_runs'] -isnot [array]) {
+                throw "GitHub did not return a workflow run list for $path."
+            }
+            if ($runs.total_count -ne 0 -or $runs.workflow_runs.Count -ne 0) {
+                throw "Fixture cleanup cannot continue with active or queued workflow runs: $path"
+            }
+        }
+    }
+}
+
+function Get-ReleaseFixtureCleanupRollout {
+    <#
+        .SYNOPSIS
+        Require the separate exact producer PR 109 check before resetting the original legacy matrix.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object[]] $Cases
+    )
+
+    $legacyMatrix = @($Cases | Where-Object { $_.case.number -in (10..17) })
+    if ($legacyMatrix.Count -eq 0) {
+        return
+    }
+    if ($legacyMatrix.Count -ne 8 -or @($legacyMatrix | Where-Object { $_.case.lane -cne 'Legacy' }).Count -ne 0) {
+        throw 'The first fixture reset requires verified evidence from all eight legacy matrix pull requests (10 through 17).'
+    }
+    $producerPull = Invoke-ReleaseFixtureRequest -Path "$producerApi/pulls/109" -TokenVariable 'RELEASE_FIXTURE_READ_TOKEN'
+    $head = $producerPull['head']
+    $base = $producerPull['base']
+    if ($producerPull['number'] -ne 109 -or ${base}?['ref'] -cne 'main' -or
+        ${base}?['repo']?['full_name'] -cne $producerRepo -or ${head}?['repo']?['full_name'] -cne $producerRepo -or
+        $null -eq ${base}?['repo']?['id'] -or ${head}?['repo']?['id'] -ne $base['repo']['id'] -or
+        ${head}?['sha'] -cnotmatch $shaPattern) {
+        throw 'Could not verify the exact producer head of PSModule/Release-GHRepository#109.'
+    }
+    $lastStable = $legacyMatrix | Where-Object { $_.case.number -eq 16 }
+    $version = [regex]::Match($lastStable.report.tag, "\A$versionCore\z")
+    if (-not $version.Success) {
+        throw 'The original legacy matrix must end with a verified stable publication from fixture pull request #16.'
+    }
+    $nextPatch = "v$($version.Groups['major'].Value).$($version.Groups['minor'].Value).$([bigint] $version.Groups['patch'].Value + 1)"
+    $prereleaseClose = ($legacyMatrix | Where-Object { $_.case.number -eq 17 }).closedAt
+    $candidate = @($Cases | Where-Object {
+            $_.case.lane -ceq 'Candidate' -and $_.case.scenario -ceq 'one-step' -and $_.case.candidate -ceq $head.sha -and
+            $_.case.parent -ceq $lastStable.case.source -and $_.report.tag -ceq $nextPatch -and
+            $null -ne $_.createdAt -and $null -ne $prereleaseClose -and
+            [datetimeoffset] $_.createdAt -gt [datetimeoffset] $prereleaseClose
+        })
+    if ($candidate.Count -ne 1) {
+        throw 'Verify the exact candidate from PSModule/Release-GHRepository#109 on the legacy matrix inventory before the first reset.'
+    }
+    $producerRunId, $attempt = $candidate[0].case.caseId -split '-', 2
+    $path = "$producerApi/actions/runs/$producerRunId"
+    $run = Invoke-ReleaseFixtureRequest -Path $path -TokenVariable 'RELEASE_FIXTURE_READ_TOKEN'
+    if ($run['id'] -ne $producerRunId -or $run['run_attempt'] -ne $attempt -or
+        $run['repository']?['id'] -ne $base['repo']['id'] -or $run['head_branch'] -cne 'main' -or
+        $run['path'] -cne '.github/workflows/Fixture-Test.yml' -or $run['event'] -cne 'workflow_dispatch' -or
+        $run['status'] -cne 'completed' -or $run['conclusion'] -cne 'success') {
+        throw "Verify the exact candidate from PSModule/Release-GHRepository#109 in a successful manual Fixture Test run: $path"
+    }
+    @{
+        pullRequest = "https://github.com/$producerRepo/pull/109"
+        candidate   = $head.sha
+        producerRun = "https://github.com/$producerRepo/actions/runs/$producerRunId"
+        fixtureRun  = $candidate[0].report.run
+    }
+}
+
+function Get-ReleaseFixtureCleanupInventory {
+    <#
+        .SYNOPSIS
+        Require the complete fixture release and tag inventory to match the allowlist and retained baseline.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Main,
+
+        [Parameter(Mandatory)]
+        [object[]] $Release,
+
+        [Parameter(Mandatory)]
+        [object[]] $Tag
+    )
+
+    Assert-ReleaseFixtureRepository
+    if ((Get-ReleaseFixtureMain -RepositoryApi $fixtureApi) -cne $Main) {
+        throw "Fixture main must remain at the recorded commit $Main."
+    }
+    Assert-NoOpenReleaseFixtureCase
+    $releases = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/releases" -Paged)
+    $refs = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/git/matching-refs/tags" -Paged)
+    if ($releases.Count -ne $Release.Count -or $refs.Count -ne $Tag.Count) {
+        throw 'The fixture release or tag inventory has unexpected or missing entries.'
+    }
+    foreach ($item in $Release) {
+        $match = @($releases | Where-Object { $_.id -eq $item.releaseId -and $_.tag_name -ceq $item.tag })
+        if ($match.Count -ne 1 -or $match[0]['draft'] -isnot [bool] -or $match[0].draft -or
+            $match[0]['prerelease'] -isnot [bool] -or $match[0].prerelease -ne $item.prerelease) {
+            throw "Expected release $($item.releaseId) for $($item.tag) with its recorded release type."
+        }
+        if ($item.tag -cne $historicalTag -and ($match[0]['immutable'] -isnot [bool] -or $match[0].immutable -or
+                $match[0]['assets'] -isnot [array] -or $match[0].assets.Count -ne 0)) {
+            throw "Release $($item.releaseId) is immutable, has assets, or returned incomplete release metadata."
+        }
+    }
+    foreach ($item in $Tag) {
+        $expectedRef = "refs/tags/$($item.tag)"
+        $match = @($refs | Where-Object { $_.ref -ceq $expectedRef })
+        if ($match.Count -ne 1 -or $match[0].object.type -cne 'commit' -or $match[0].object.sha -cne $item.commit) {
+            throw "Expected $expectedRef to point directly to $($item.commit)."
+        }
+    }
+    @{ releases = $releases; tags = $refs }
+}
+
+function Invoke-ReleaseFixtureCleanup {
+    <#
+        .SYNOPSIS
+        Preview or remove the verified releases and tags of one batch in the static release fixture.
+
+        .DESCRIPTION
+        Read the exact case reports and verify the full inventory against the batch and the historical v0.0.1.
+        Apply requires exclusive use of the fixture. It saves a new evidence file before the first DELETE.
+
+        .EXAMPLE
+        Invoke-ReleaseFixtureCleanup -BatchPath .\batch.json
+
+        .EXAMPLE
+        Invoke-ReleaseFixtureCleanup -BatchPath .\batch.json -Apply -EvidencePath .\cleanup-evidence.json
+    #>
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        # A local JSON file with fixture main and the exact case PR numbers, producer SHAs, and release IDs.
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string] $BatchPath,
+
+        # A new local file outside the fixture for the evidence saved before apply.
+        [Parameter()]
+        [string] $EvidencePath,
+
+        # Delete the verified batch inventory instead of returning a read-only preview.
+        [Parameter()]
+        [switch] $Apply
+    )
+
+    if ($Apply -and [string]::IsNullOrWhiteSpace($EvidencePath)) {
+        throw 'Apply requires a new local evidence file path.'
+    }
+    $batch = Get-Content -LiteralPath $BatchPath -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
+    if ($batch -isnot [System.Collections.IDictionary] -or $batch.Count -ne 2 -or
+        $batch['main'] -isnot [string] -or $batch.main -cnotmatch $shaPattern -or
+        $batch['cases'] -isnot [array] -or $batch.cases.Count -eq 0) {
+        throw 'The batch must contain the exact fixture main SHA and a nonempty cases array.'
+    }
+
+    $pullNumbers = [System.Collections.Generic.HashSet[long]]::new()
+    $releaseIds = [System.Collections.Generic.HashSet[long]]::new()
+    foreach ($entry in $batch.cases) {
+        if ($entry -isnot [System.Collections.IDictionary] -or $entry.Count -ne 3 -or
+            $entry['pullRequest'] -isnot [long] -or $entry.pullRequest -le 0 -or -not $pullNumbers.Add($entry.pullRequest) -or
+            $entry['candidate'] -isnot [string] -or $entry.candidate -cnotmatch $shaPattern -or -not $entry.Contains('releaseId')) {
+            throw 'Each case must have a unique fixture PR, an exact producer SHA, and a unique nonhistorical release ID or null.'
+        }
+        $id = $entry.releaseId
+        if ($null -ne $id -and ($id -isnot [long] -or $id -le 0 -or $id -eq $historicalReleaseId -or -not $releaseIds.Add($id))) {
+            throw "The release ID for fixture pull request #$($entry.pullRequest) is invalid, protected, or duplicated."
+        }
+    }
+
+    Assert-ReleaseFixtureRepository
+    if ((Get-ReleaseFixtureMain -RepositoryApi $fixtureApi) -cne $batch.main) {
+        throw "Fixture main does not match the recorded commit $($batch.main)."
+    }
+    Assert-ReleaseFixtureSeed -Main $batch.main
+    Assert-ReleaseFixtureCleanupIdle
+    $cases = @(foreach ($entry in $batch.cases) {
+            Get-ReleaseFixtureCleanupCase -Entry $entry
+        })
+    $rollout = Get-ReleaseFixtureCleanupRollout -Cases $cases
+    $tagNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $remove = @(foreach ($item in $cases) {
+            if ($null -ne $item.report.tag) {
+                if (-not $tagNames.Add($item.report.tag)) {
+                    throw "More than one case reports tag $($item.report.tag)."
+                }
+                @{
+                    releaseId  = $item.releaseId
+                    tag        = $item.report.tag
+                    commit     = $item.case.source
+                    prerelease = $item.case.scenario -ceq 'legacy-prerelease'
+                }
+            }
+        })
+    $baseline = @{ releaseId = $historicalReleaseId; tag = $historicalTag; commit = $historicalCommit; prerelease = $false }
+    $remainingReleases = @($baseline) + $remove
+    $remainingTags = $remainingReleases
+    $inventoryCheck = @{ Main = $batch.main; Release = $remainingReleases; Tag = $remainingTags }
+    $inventory = Get-ReleaseFixtureCleanupInventory @inventoryCheck
+    $plan = [ordered]@{
+        repository   = $fixtureRepo
+        repositoryId = $fixtureId
+        main         = $batch.main
+        baseline     = $baseline
+        cases        = $cases
+        rollout      = $rollout
+        remove       = $remove
+        inventory    = $inventory
+    }
+    if (-not $Apply -or $remove.Count -eq 0 -or
+        -not $PSCmdlet.ShouldProcess($fixtureRepo, "Archive evidence and remove $($remove.Count) verified release/tag pairs")) {
+        return $plan
+    }
+
+    $provider = $null
+    $drive = $null
+    $path = $PSCmdlet.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidencePath, [ref] $provider, [ref] $drive)
+    if ($provider.Name -cne 'FileSystem' -or [IO.File]::Exists($path) -or [IO.Directory]::Exists($path)) {
+        throw "The evidence path must be a new local file. It already exists or is not a file system path: $EvidencePath"
+    }
+    $json = ConvertTo-Json -InputObject $plan -Depth 30
+    $bytes = [Text.Encoding]::UTF8.GetBytes("$json`n")
+    $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $file.Write($bytes, 0, $bytes.Length)
+        $file.Flush($true)
+    } finally {
+        $file.Dispose()
+    }
+    Write-Verbose -Message "Saved fixture evidence to $path. A failed cleanup can leave a partial batch."
+
+    $null = Get-ReleaseFixtureCleanupRollout -Cases $cases
+    foreach ($item in $remove) {
+        Assert-ReleaseFixtureCleanupIdle
+        $null = Get-ReleaseFixtureCleanupInventory @inventoryCheck
+        Invoke-ReleaseFixtureRequest -Path "$fixtureApi/releases/$($item.releaseId)" -Method DELETE
+        $inventoryCheck.Release = @($inventoryCheck.Release | Where-Object { $_.releaseId -ne $item.releaseId })
+
+        # GitHub does not offer a conditional ref DELETE. Recheck the exact ref and inventory before the call.
+        Assert-ReleaseFixtureCleanupIdle
+        $null = Get-ReleaseFixtureCleanupInventory @inventoryCheck
+        Invoke-ReleaseFixtureRequest -Path "$fixtureApi/git/refs/tags/$($item.tag)" -Method DELETE
+        $inventoryCheck.Tag = @($inventoryCheck.Tag | Where-Object { $_.tag -cne $item.tag })
+    }
+    $null = Get-ReleaseFixtureCleanupInventory @inventoryCheck
+
+    $plan['evidencePath'] = $path
+    $plan
+}
+
 Export-ModuleMember -Function @(
+    'Invoke-ReleaseFixtureCleanup'
     'Get-ReleaseFixtureOpenCase'
     'Close-ReleaseFixtureCase'
     'Invoke-ReleaseFixtureRun'

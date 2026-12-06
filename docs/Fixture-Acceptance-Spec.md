@@ -34,8 +34,11 @@ One commit on a pull request must be enough to start verification. No person tak
 ## Design decision
 
 The lifecycle is a static test repository, `PSModule/Release-GHRepository-Test`, with the fixed repository ID. The harness
-checks the repository and its trusted files before it writes. A fresh or template repository, several fixtures, or several
-repositories remain possible later. Any design must meet requirements 1 to 8.
+checks the repository and its trusted files before it writes. Between batches, cleanup retains the verified evidence and returns
+only the release and tag inventory to its historical `v0.0.1` baseline. It does not rewrite fixture `main` or pull request
+history. Each removable pair needs verified evidence of the case and an exact release ID, tag name, and tested commit.
+A fresh or template repository, several fixtures, or several repositories remain possible later. Any design must meet
+requirements 1 to 8.
 
 ## Status of the static design
 
@@ -46,5 +49,6 @@ These items are different. Do not treat one as proof of another.
 | Seed ownership | This repository holds the versioned trusted fixture files in `fixtures/release-fixture/seed`. The write path fails if fixture `main` differs from them. | Implemented as a preflight. It checks the seed. It does not copy the seed to the fixture. |
 | One-time authorization | Protect the fixture branch while allowing Shelly to bypass review only on fixture pull requests. | The [fixture rulesets](Fixture-Test.md#fixture-authorization) are active. Fixture PR 8 verified the legacy squash and release. |
 | Automatic candidate check | A producer code change requests a case for its exact pull request head. | Enable the [opt-in check](Fixture-Test.md#test-a-producer-pull-request-automatically) after the legacy matrix and a separate exact-candidate case pass. A one-shot pair is not required. |
-| Published legacy scenarios | Exercise the v2.0.3 caller contract with real pull request events. | The [legacy lane](Fixture-Test.md#test-documented-v203-behavior) runs one selected case per dispatch against an existing stable release. Seed rollout, label setup, and live verification are pending. |
+| Published legacy scenarios | Exercise the v2.0.3 caller contract with real pull request events. | The initial eight cases passed. The [legacy lane](Fixture-Test.md#test-documented-v203-behavior) runs one selected case per dispatch against an existing stable release. |
+| Guarded batch cleanup | Remove only the verified batch's releases and tags after saving evidence. Preserve the historical baseline. | The [operator command](Fixture-Test.md#clean-up-a-completed-batch) previews by default. Explicit apply requires exclusive use of the fixture. The first reset must wait for the exact `#109` check; live apply is not verified. |
 | Automatic repeatable matrix | One producer commit runs the whole case matrix, in order, with cleanup between cases. | Missing. The current automatic workflow runs one patch case. |
