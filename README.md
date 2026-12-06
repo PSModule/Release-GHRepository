@@ -89,7 +89,7 @@ Add a workflow in your repository using the following example:
 name: Release-GHRepository
 
 on:
-  pull_request_target:
+  pull_request:
     branches:
       - main
     types:
@@ -100,7 +100,7 @@ on:
       - labeled
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.base.ref }}
 
 jobs:
   Release-GHRepository:
@@ -133,3 +133,9 @@ Invoke-Pester -Path .\tests\ReleaseCleanup.Tests.ps1 -Output Detailed
 
 The tests run the action script with isolated pull request events and release fixtures.
 GitHub and git commands are mocked so no real releases or tags are created or deleted.
+
+## Fixture maintenance
+
+The [fixture lifecycle](docs/Fixture-Test.md#run-the-full-fixture-lifecycle) runs the published action against a dedicated test
+repository. The producer installs the test files for each batch, runs the scenarios, and resets the fixture to its README-only
+state after it saves the evidence. This does not change the release action or its `AutoCleanup` setting.

@@ -1,0 +1,24 @@
+name: Fixture Candidate Request
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize]
+    paths:
+      - action.yml
+      - src/**
+
+permissions: {}
+
+jobs:
+  Request:
+    name: Request a fixture test
+    if: >-
+      github.repository == 'PSModule/Release-GHRepository' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Record the request
+        shell: pwsh
+        run: Write-Output 'This job requests a fixture test. See Fixture Test for the result.'

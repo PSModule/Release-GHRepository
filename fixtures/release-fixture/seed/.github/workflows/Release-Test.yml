@@ -1,0 +1,226 @@
+name: Release integration
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, labeled, unlabeled, edited]
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: Release-GHRepository-Test
+  queue: max
+
+jobs:
+  Prepare:
+    name: Select the case and record the inventory
+    if: >-
+      ${{ github.repository == 'PSModule/Release-GHRepository-Test'
+      && github.repository_id == '1477027955'
+      && (github.event_name == 'push' || github.event.pull_request.head.repo.id == github.event.repository.id) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      caseId: ${{ steps.fixture.outputs.caseId }}
+      candidate: ${{ steps.fixture.outputs.candidate }}
+      scenario: ${{ steps.fixture.outputs.scenario }}
+      pullRequest: ${{ steps.fixture.outputs.pullRequest }}
+      head: ${{ steps.fixture.outputs.head }}
+      before: ${{ steps.fixture.outputs.before }}
+      defaultBump: ${{ steps.fixture.outputs.defaultBump }}
+      whatIf: ${{ steps.fixture.outputs.whatIf }}
+    steps:
+      - name: Check out the fixture
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Prepare the case
+        id: fixture
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tests/Invoke-ReleaseFixture.ps1 -Stage Prepare
+
+  Plan:
+    name: Calculate the version
+    needs: Prepare
+    if: ${{ needs.Prepare.outputs.caseId != '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      calculate: ${{ steps.calculate.outcome }}
+      control: >-
+        ${{ steps.control.outcome == 'success' && steps.control.outputs.Decision == 'release'
+        && steps.control.outputs.BumpSource == 'ActionInput' && steps.control.outputs.ReleaseVersion != ''
+        && steps.control.outputs.ReleasePlan != '' }}
+      decision: ${{ steps.calculate.outputs.Decision }}
+      bumpSource: ${{ steps.calculate.outputs.BumpSource }}
+      version: ${{ steps.calculate.outputs.ReleaseVersion }}
+      plan: ${{ steps.calculate.outputs.ReleasePlan }}
+    steps:
+      - name: Check out the fixture
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check out the exact candidate
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          repository: PSModule/Release-GHRepository
+          ref: ${{ needs.Prepare.outputs.candidate }}
+          path: .release-action
+          persist-credentials: false
+
+      - name: Confirm the case can calculate with a default bump
+        id: control
+        if: ${{ needs.Prepare.outputs.scenario == 'missing-decision' }}
+        uses: ./.release-action
+        with:
+          Mode: calculate
+          DefaultBump: patch
+
+      - name: Calculate the version
+        id: calculate
+        uses: ./.release-action
+        with:
+          Mode: calculate
+          DefaultBump: ${{ needs.Prepare.outputs.defaultBump }}
+
+  CI:
+    name: Test the exact commit
+    needs: [Prepare, Plan]
+    if: ${{ !cancelled() && needs.Prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      testedSha: ${{ steps.source.outputs.sha }}
+      fault: ${{ steps.fault.outcome }}
+    steps:
+      - name: Check out the fixture
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Test case selection and inventory assertions
+        uses: PSModule/Invoke-Pester@4ff33199141fdf22568990b6107fe3148ae93a1c  # v5.1.0
+        with:
+          Path: tests
+          Version: 6.1.0
+
+      - name: Record the tested SHA
+        id: source
+        shell: pwsh
+        run: |
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -cne $env:GITHUB_SHA) {
+            throw 'CI did not test the run commit.'
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha=$sha"
+
+      - name: Inject a failure only on the pushed commit
+        id: fault
+        if: ${{ github.event_name == 'push' && needs.Prepare.outputs.scenario == 'ci-failure' }}
+        shell: pwsh
+        run: throw 'Intentional CI failure on the pushed fixture commit.'
+
+  Publish:
+    name: Publish the tested commit
+    needs: [Prepare, Plan, CI]
+    if: >-
+      ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.Prepare.outputs.caseId != '' && needs.Plan.outputs.decision == 'release'
+      && needs.CI.outputs.testedSha == github.sha }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check out the exact candidate
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          repository: PSModule/Release-GHRepository
+          ref: ${{ needs.Prepare.outputs.candidate }}
+          path: .release-action
+          persist-credentials: false
+
+      - name: Require the staged handoff
+        if: ${{ needs.Prepare.outputs.scenario != 'one-step' }}
+        shell: pwsh
+        env:
+          RELEASE_PLAN: ${{ needs.Plan.outputs.plan }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_PLAN)) {
+            throw 'The staged publisher requires an unchanged plan from this run.'
+          }
+
+      - name: Publish with the plan
+        if: ${{ needs.Prepare.outputs.scenario != 'one-step' }}
+        uses: ./.release-action
+        with:
+          Mode: publish
+          DefaultBump: ${{ needs.Prepare.outputs.defaultBump }}
+          ReleasePlan: ${{ needs.Plan.outputs.plan }}
+          WhatIf: ${{ needs.Prepare.outputs.whatIf }}
+
+      - name: Calculate and publish in one step
+        if: ${{ needs.Prepare.outputs.scenario == 'one-step' }}
+        uses: ./.release-action
+        with:
+          Mode: publish
+          DefaultBump: ${{ needs.Prepare.outputs.defaultBump }}
+          WhatIf: ${{ needs.Prepare.outputs.whatIf }}
+
+  Verify:
+    name: Verify the fixture result
+    needs: [Prepare, Plan, CI, Publish]
+    if: ${{ !cancelled() && needs.Prepare.result == 'success' && needs.Prepare.outputs.caseId != '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out the fixture
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify and report the case
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_CASE_ID: ${{ needs.Prepare.outputs.caseId }}
+          FIXTURE_CANDIDATE: ${{ needs.Prepare.outputs.candidate }}
+          FIXTURE_SCENARIO: ${{ needs.Prepare.outputs.scenario }}
+          FIXTURE_PR: ${{ needs.Prepare.outputs.pullRequest }}
+          FIXTURE_HEAD: ${{ needs.Prepare.outputs.head }}
+          FIXTURE_BEFORE: ${{ needs.Prepare.outputs.before }}
+          FIXTURE_PLAN: ${{ needs.Plan.result }}
+          FIXTURE_CALCULATE: ${{ needs.Plan.outputs.calculate }}
+          FIXTURE_CONTROL: ${{ needs.Plan.outputs.control }}
+          FIXTURE_DECISION: ${{ needs.Plan.outputs.decision }}
+          FIXTURE_BUMP_SOURCE: ${{ needs.Plan.outputs.bumpSource }}
+          FIXTURE_VERSION: ${{ needs.Plan.outputs.version }}
+          FIXTURE_HAS_PLAN: ${{ needs.Plan.outputs.plan != '' }}
+          FIXTURE_CI: ${{ needs.CI.result }}
+          FIXTURE_TESTED_SHA: ${{ needs.CI.outputs.testedSha }}
+          FIXTURE_FAULT: ${{ needs.CI.outputs.fault }}
+          FIXTURE_PUBLISH: ${{ needs.Publish.result }}
+        run: ./tests/Invoke-ReleaseFixture.ps1 -Stage Verify

@@ -1,0 +1,5 @@
+# GitHub Actions supports queue: max. Remove this exception when CI uses a parser that supports it.
+paths:
+  '.github/workflows/{Fixture-Test,Fixture-Pair-Test,Fixture-Lifecycle}.yml':
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'
