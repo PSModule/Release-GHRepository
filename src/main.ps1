@@ -1,388 +1,337 @@
-﻿[Diagnostics.CodeAnalysis.SuppressMessageAttribute(
-    'PSAvoidLongLines', '', Justification = 'Long ternary operators are used for readability.'
-)]
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute(
-    'PSUseDeclaredVarsMoreThanAssignments', '',
-    Justification = 'Parameter is used in dynamic parameter validation.'
-)]
+#Requires -Version 7.2
+
+<#
+    .SYNOPSIS
+    Run Release-GHRepository for the current GitHub Actions event.
+
+    .DESCRIPTION
+    Return Calculate outputs or execute the validated Publish plan.
+
+    .EXAMPLE
+    .\main.ps1 -Settings $releaseSettings
+
+    Run the action in the mode selected by the resolved settings.
+
+    .INPUTS
+    None
+
+    You can't pipe objects to main.ps1.
+
+    .OUTPUTS
+    System.String
+
+    Operational logs for the current GitHub Actions run.
+#>
 [CmdletBinding()]
-param()
+param(
+    # The release policy resolved before GitHub-Script starts.
+    [Parameter(Mandatory)]
+    [ValidateNotNull()]
+    [PSCustomObject] $Settings,
+
+    # The unchanged, source-bound ReleasePlan from Calculate.
+    [Parameter()]
+    [string] $ReleasePlan
+)
+
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+
+function Invoke-ReleaseGitHubWrite {
+    <#
+        .SYNOPSIS
+        Submit an explicit write to the GitHub release repository.
+    #>
+    [OutputType([PSCustomObject])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Endpoint,
+
+        [Parameter(Mandatory)]
+        [string] $Hostname,
+
+        [Parameter(Mandatory)]
+        [string] $Resource,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Body,
+
+        [Parameter()]
+        [ValidateSet('POST', 'PATCH')]
+        [string] $Method = 'POST'
+    )
+
+    $requestPath = [IO.Path]::GetTempFileName()
+    try {
+        $payload = ConvertTo-Json -InputObject $Body -Depth 10 -Compress
+        [IO.File]::WriteAllText($requestPath, $payload)
+        $response = gh api $Endpoint --hostname $Hostname --method $Method --input $requestPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to write $Resource. gh exited with code [$LASTEXITCODE]."
+        }
+        $result = ConvertFrom-Json -InputObject ($response -join "`n") -NoEnumerate
+        if ($null -eq $result) {
+            throw "GitHub returned no response when writing $Resource."
+        }
+        $result
+    } finally {
+        [IO.File]::Delete($requestPath)
+    }
+}
+
+$statePath = Join-Path -Path $PSScriptRoot -ChildPath 'Release-GHRepository.State.ps1'
+. $statePath
+
+$planParameters = @{ Settings = $Settings }
+if ($ReleasePlan) {
+    if ($Settings.Mode -cne 'publish') {
+        throw 'ReleasePlan requires Mode: publish.'
+    }
+    $fields = $ReleasePlan.Split('|')
+    if ($fields.Count -ne 2 -or $fields[0] -cnotmatch '\A[0-9A-F]{64}\z') {
+        throw 'Invalid ReleasePlan. Pass the unchanged output from Calculate.'
+    }
+    $planParameters.PlanFingerprint = $fields[0]
+    if ($fields[1]) {
+        $calculationTime = [datetime]::MinValue
+        $parsedTime = [datetime]::TryParseExact(
+            $fields[1], 'o', [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref] $calculationTime
+        )
+        if (-not $parsedTime -or $calculationTime.Kind -ne [DateTimeKind]::Utc) {
+            throw 'Invalid ReleasePlan calculation time. Pass the unchanged output from Calculate.'
+        }
+        $planParameters.CalculationTime = $calculationTime
+    }
+}
+
+$helperModulePath = Join-Path -Path $PSScriptRoot -ChildPath 'Release-GHRepository.Helpers.psm1'
+$planPath = Join-Path -Path $PSScriptRoot -ChildPath 'Get-EventReleasePlan.ps1'
+Import-Module -Name $helperModulePath -Force
 
 LogGroup 'Loading libraries' {
-    'powershell-yaml', 'PSSemVer' | ForEach-Object {
-        $name = $_
-        Write-Output "Installing module: $name"
-        $count = 5
-        $delay = 10
-        for ($i = 1; $i -le $count; $i++) {
-            try {
-                Install-PSResource -Name $name -WarningAction SilentlyContinue -TrustRepository -Repository PSGallery
-                break
-            } catch {
-                Write-Warning "Installation of $name failed with error: $_"
-                if ($i -eq $count) {
-                    throw $_
-                }
-                Write-Warning "Retrying in $delay seconds..."
-                Start-Sleep -Seconds $delay
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            Install-PSResource -Name PSSemVer -WarningAction SilentlyContinue -TrustRepository -Repository PSGallery
+            break
+        } catch {
+            $installationError = $_
+            Write-Warning "Installation of PSSemVer failed: $installationError"
+            if ($attempt -eq 5) {
+                throw $installationError
             }
+            Start-Sleep -Seconds 10
         }
-        Import-Module -Name $name
     }
+    Import-Module -Name PSSemVer
 }
 
-LogGroup 'Set configuration' {
-    if (-not (Test-Path -Path $env:PSMODULE_AUTO_RELEASE_INPUT_ConfigurationFile -PathType Leaf)) {
-        Write-Output "Configuration file not found at [$env:PSMODULE_AUTO_RELEASE_INPUT_ConfigurationFile]"
-    } else {
-        Write-Output "Reading from configuration file [$env:PSMODULE_AUTO_RELEASE_INPUT_ConfigurationFile]"
-        $configuration = ConvertFrom-Yaml -Yaml (Get-Content $env:PSMODULE_AUTO_RELEASE_INPUT_ConfigurationFile -Raw)
+if ($Settings.Mode -ceq 'calculate') {
+    $plan = & $planPath @planParameters
+    if ($env:PSMODULE_AUTO_RELEASE_CHECK_PUBLISHER -ceq 'true' -and $env:GITHUB_EVENT_NAME -ceq 'pull_request') {
+        $contextCheck = Join-Path -Path $PSScriptRoot -ChildPath 'Test-ReleaseDecisionContext.ps1'
+        $null = & $contextCheck -CurrentPullRequest $plan.PullRequest
     }
-
-    $autoCleanup = ![string]::IsNullOrEmpty($configuration.AutoCleanup) ? $configuration.AutoCleanup -eq 'true' : $env:PSMODULE_AUTO_RELEASE_INPUT_AutoCleanup -eq 'true'
-    $autoPatching = ![string]::IsNullOrEmpty($configuration.AutoPatching) ? $configuration.AutoPatching -eq 'true' : $env:PSMODULE_AUTO_RELEASE_INPUT_AutoPatching -eq 'true'
-    $createMajorTag = ![string]::IsNullOrEmpty($configuration.CreateMajorTag) ? $configuration.CreateMajorTag -EQ 'true' : $env:PSMODULE_AUTO_RELEASE_INPUT_CreateMajorTag -EQ 'true'
-    $createMinorTag = ![string]::IsNullOrEmpty($configuration.CreateMinorTag) ? $configuration.CreateMinorTag -eq 'true' : $env:PSMODULE_AUTO_RELEASE_INPUT_CreateMinorTag -eq 'true'
-    $datePrereleaseFormat = ![string]::IsNullOrEmpty($configuration.DatePrereleaseFormat) ? $configuration.DatePrereleaseFormat : $env:PSMODULE_AUTO_RELEASE_INPUT_DatePrereleaseFormat
-    $incrementalPrerelease = ![string]::IsNullOrEmpty($configuration.IncrementalPrerelease) ? $configuration.IncrementalPrerelease -eq 'true' : $env:PSMODULE_AUTO_RELEASE_INPUT_IncrementalPrerelease -eq 'true'
-    $usePRBodyAsReleaseNotes = ![string]::IsNullOrEmpty($configuration.UsePRBodyAsReleaseNotes) ? $configuration.UsePRBodyAsReleaseNotes -eq 'true' : $env:PSMODULE_AUTO_RELEASE_INPUT_UsePRBodyAsReleaseNotes -eq 'true'
-    $usePRTitleAsReleaseName = ![string]::IsNullOrEmpty($configuration.UsePRTitleAsReleaseName) ? $configuration.UsePRTitleAsReleaseName -eq 'true' : $env:PSMODULE_AUTO_RELEASE_INPUT_UsePRTitleAsReleaseName -eq 'true'
-    $usePRTitleAsNotesHeading = ![string]::IsNullOrEmpty($configuration.UsePRTitleAsNotesHeading) ? $configuration.UsePRTitleAsNotesHeading -eq 'true' : $env:PSMODULE_AUTO_RELEASE_INPUT_UsePRTitleAsNotesHeading -eq 'true'
-    $versionPrefix = ![string]::IsNullOrEmpty($configuration.VersionPrefix) ? $configuration.VersionPrefix : $env:PSMODULE_AUTO_RELEASE_INPUT_VersionPrefix
-    $whatIf = ![string]::IsNullOrEmpty($configuration.WhatIf) ? $configuration.WhatIf -eq 'true' : $env:PSMODULE_AUTO_RELEASE_INPUT_WhatIf -eq 'true'
-
-    $ignoreLabels = (![string]::IsNullOrEmpty($configuration.IgnoreLabels) ? $configuration.IgnoreLabels : $env:PSMODULE_AUTO_RELEASE_INPUT_IgnoreLabels) -split ',' | ForEach-Object { $_.Trim() }
-    $majorLabels = (![string]::IsNullOrEmpty($configuration.MajorLabels) ? $configuration.MajorLabels : $env:PSMODULE_AUTO_RELEASE_INPUT_MajorLabels) -split ',' | ForEach-Object { $_.Trim() }
-    $minorLabels = (![string]::IsNullOrEmpty($configuration.MinorLabels) ? $configuration.MinorLabels : $env:PSMODULE_AUTO_RELEASE_INPUT_MinorLabels) -split ',' | ForEach-Object { $_.Trim() }
-    $patchLabels = (![string]::IsNullOrEmpty($configuration.PatchLabels) ? $configuration.PatchLabels : $env:PSMODULE_AUTO_RELEASE_INPUT_PatchLabels) -split ',' | ForEach-Object { $_.Trim() }
-
-    Write-Output '-------------------------------------------------'
-    Write-Output "Auto cleanup enabled:           [$autoCleanup]"
-    Write-Output "Auto patching enabled:          [$autoPatching]"
-    Write-Output "Create major tag enabled:       [$createMajorTag]"
-    Write-Output "Create minor tag enabled:       [$createMinorTag]"
-    Write-Output "Date-based prerelease format:   [$datePrereleaseFormat]"
-    Write-Output "Incremental prerelease enabled: [$incrementalPrerelease]"
-    Write-Output "Use PR body as release notes:   [$usePRBodyAsReleaseNotes]"
-    Write-Output "Use PR title as release name:   [$usePRTitleAsReleaseName]"
-    Write-Output "Use PR title as notes heading:  [$usePRTitleAsNotesHeading]"
-    Write-Output "Version prefix:                 [$versionPrefix]"
-    Write-Output "What if mode:                   [$whatIf]"
-    Write-Output ''
-    Write-Output "Ignore labels:                  [$($ignoreLabels -join ', ')]"
-    Write-Output "Major labels:                   [$($majorLabels -join ', ')]"
-    Write-Output "Minor labels:                   [$($minorLabels -join ', ')]"
-    Write-Output "Patch labels:                   [$($patchLabels -join ', ')]"
-    Write-Output '-------------------------------------------------'
-}
-
-LogGroup 'Event information - JSON' {
-    $githubEventJson = Get-Content $env:GITHUB_EVENT_PATH
-    $githubEventJson | Format-List | Out-String
-}
-
-LogGroup 'Event information - Object' {
-    $githubEvent = $githubEventJson | ConvertFrom-Json
-    if (-not $githubEvent.pull_request) {
-        Write-GitHubWarning 'This is not run for a pull request. Exiting.'
-        exit
+    Set-GitHubOutput -Name Decision -Value $plan.Decision
+    Set-GitHubOutput -Name BumpSource -Value $plan.ReleaseDecision.BumpSource
+    if ($plan.Decision -ceq 'release') {
+        Set-GitHubOutput -Name ReleaseVersion -Value $plan.ReleaseVersion
+        Set-GitHubOutput -Name ReleasePlan -Value $plan.ReleasePlan
+        if ($plan.CalculatedAt) {
+            Set-GitHubOutput -Name CalculatedAt -Value $plan.CalculatedAt
+        }
     }
-    $pull_request = $githubEvent.pull_request
-    $githubEvent | Format-List | Out-String
-}
-
-$defaultBranchName = (gh repo view --json defaultBranchRef | ConvertFrom-Json | Select-Object -ExpandProperty defaultBranchRef).name
-$isPullRequest = $githubEvent.PSObject.Properties.Name -Contains 'pull_request'
-if (-not ($isPullRequest -or $whatIf)) {
-    Write-Warning '⚠️ A release should not be created in this context. Exiting.'
-    exit
-}
-$actionType = $githubEvent.action
-$isMerged = ($pull_request.merged).ToString() -eq 'True'
-$prIsClosed = $pull_request.state -eq 'closed'
-$prBaseRef = $pull_request.base.ref
-$prHeadRef = $pull_request.head.ref
-$targetIsDefaultBranch = $pull_request.base.ref -eq $defaultBranchName
-
-Write-Output '-------------------------------------------------'
-Write-Output "Default branch:                 [$defaultBranchName]"
-Write-Output "Is a pull request event:        [$isPullRequest]"
-Write-Output "Action type:                    [$actionType]"
-Write-Output "PR Merged:                      [$isMerged]"
-Write-Output "PR Closed:                      [$prIsClosed]"
-Write-Output "PR Base Ref:                    [$prBaseRef]"
-Write-Output "PR Head Ref:                    [$prHeadRef]"
-Write-Output "Target is default branch:       [$targetIsDefaultBranch]"
-Write-Output '-------------------------------------------------'
-
-LogGroup 'Pull request - details' {
-    $pull_request | Format-List | Out-String
-}
-
-LogGroup 'Pull request - Labels' {
-    $labels = @()
-    $labels += $pull_request.labels.name
-    $labels | Format-List | Out-String
-}
-
-$createRelease = $isMerged -and $targetIsDefaultBranch
-$closedPullRequest = $prIsClosed -and -not $isMerged
-$createPrerelease = $labels -Contains 'prerelease' -and -not $createRelease -and -not $closedPullRequest
-$prereleaseName = $prHeadRef -replace '[^a-zA-Z0-9]'
-
-$ignoreRelease = ($labels | Where-Object { $ignoreLabels -contains $_ }).Count -gt 0
-if ($ignoreRelease) {
-    Write-Output 'Ignoring release creation.'
     return
 }
 
-$majorRelease = ($labels | Where-Object { $majorLabels -contains $_ }).Count -gt 0
-$minorRelease = ($labels | Where-Object { $minorLabels -contains $_ }).Count -gt 0 -and -not $majorRelease
-$patchRelease = (($labels | Where-Object { $patchLabels -contains $_ }).Count -gt 0 -or $autoPatching) -and -not $majorRelease -and -not $minorRelease
+$whatIf = $Settings.WhatIf
+$eventName = $env:GITHUB_EVENT_NAME
+$githubEvent = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($env:GITHUB_EVENT_PATH))
+$isPullRequest = $eventName -ceq 'pull_request'
+$isBranchPush = $eventName -ceq 'push' -and $githubEvent.deleted -ne $true -and $githubEvent.ref -cnotlike 'refs/tags/*'
+if (-not $isPullRequest -and -not $isBranchPush) {
+    if ($ReleasePlan) {
+        throw 'ReleasePlan was supplied, but this event is not eligible for publication.'
+    }
+    Write-GitHubWarning 'This event is not eligible for publication or pull request cleanup.'
+    return
+}
 
-Write-Output '-------------------------------------------------'
-Write-Output "Create a release:               [$createRelease]"
+$planParameters.GitHubEvent = $githubEvent
+$plan = & $planPath @planParameters
+if ($null -eq $plan) {
+    Write-GitHubWarning 'No open pull request matches this branch push. No release will be published.'
+    return
+}
+
+$pullRequest = $plan.PullRequest
+$targetRepository = $plan.TargetRepository
+$repositoryArgument = "$($plan.Hostname)/$targetRepository"
+$writeParameters = @{ Hostname = $plan.Hostname }
+$decision = $plan.ReleaseDecision
+$intent = $plan.Intent
+$createPrerelease = [bool] $intent.Prerelease
+
+Write-Output "Auto cleanup enabled:           [$($Settings.AutoCleanup)]"
+Write-Output "Default bump:                   [$($Settings.DefaultBump)]"
+Write-Output "Default bump source:            [$($Settings.DefaultBumpSource)]"
+Write-Output "Default bump applied:           [$($decision.DefaultBumpApplied)]"
+Write-Output "Bump source:                    [$($decision.BumpSource)]"
+Write-Output "Date-based prerelease format:   [$($Settings.DatePrereleaseFormat)]"
+Write-Output "Use PR body as release notes:   [$($Settings.UsePRBodyAsReleaseNotes)]"
+Write-Output "Version prefix:                 [$($Settings.VersionPrefix)]"
+Write-Output "What if mode:                   [$whatIf]"
+Write-Output "Skip release:                   [$($decision.Skip)]"
 Write-Output "Create a prerelease:            [$createPrerelease]"
-Write-Output "Create a major release:         [$majorRelease]"
-Write-Output "Create a minor release:         [$minorRelease]"
-Write-Output "Create a patch release:         [$patchRelease]"
-Write-Output "Closed pull request:            [$closedPullRequest]"
-Write-Output '-------------------------------------------------'
 
-LogGroup 'Get releases' {
-    $releases = gh release list --json 'createdAt,isDraft,isLatest,isPrerelease,name,publishedAt,tagName' | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error 'Failed to list all releases for the repo.'
-        exit $LASTEXITCODE
-    }
-    $releases | Select-Object -Property name, isPrerelease, isLatest, publishedAt | Format-Table | Out-String
-}
-
-LogGroup 'Get latest version' {
-    $latestRelease = $releases | Where-Object { $_.isLatest -eq $true }
-    $latestRelease | Format-List | Out-String
-    $latestVersionString = $latestRelease.tagName
-    if (![string]::IsNullOrEmpty($latestVersionString)) {
-        $latestVersion = $latestVersionString | ConvertTo-PSSemVer
-        Write-Output '-------------------------------------------------'
-        Write-Output 'Latest version:'
-        $latestVersion | Format-Table
-        $latestVersion = $latestVersion.ToString()
+if ($isPullRequest) {
+    foreach ($definition in Get-ReleaseLabelDefinition) {
+        $arguments = @(
+            'label', 'create', $definition.Name, '--repo', $repositoryArgument
+            '--color', $definition.Color, '--description', $definition.Description, '--force'
+        )
+        if ($whatIf) {
+            Write-Output "WhatIf: gh $($arguments -join ' ')"
+        } else {
+            gh @arguments
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to provision canonical label [$($definition.Name)]. gh exited with code [$LASTEXITCODE]."
+            }
+        }
     }
 }
 
-Write-Output '-------------------------------------------------'
-Write-Output "Latest version:                 [$latestVersion]"
-Write-Output '-------------------------------------------------'
-
-if ($createPrerelease -or $createRelease -or $whatIf) {
-    LogGroup 'Calculate new version' {
-        $latestVersion = New-PSSemVer -Version $latestVersion
-        $newVersion = New-PSSemVer -Version $latestVersion
-        $newVersion.Prefix = $versionPrefix
-        if ($majorRelease) {
-            Write-Output 'Incrementing major version.'
-            $newVersion.BumpMajor()
-        } elseif ($minorRelease) {
-            Write-Output 'Incrementing minor version.'
-            $newVersion.BumpMinor()
-        } elseif ($patchRelease) {
-            Write-Output 'Incrementing patch version.'
-            $newVersion.BumpPatch()
-        } else {
-            Write-Output 'Skipping release creation, exiting.'
-            return
+if ($intent) {
+    $tag = $intent.Tag
+    $target = $intent.SourceSha
+    $aliases = [ordered]@{}
+    if ($plan.Stable -and ($intent.CreateMajorTag -or $intent.CreateMinorTag)) {
+        $version = [semver] $intent.Version
+        $stableVersions = @($plan.History.CompletedStable) + [PSCustomObject]@{ Version = $version; SourceSha = $target }
+        $stableVersions = $stableVersions | Sort-Object -Property Version -Descending
+        if ($intent.CreateMajorTag) {
+            $greatest = $stableVersions | Where-Object { $_.Version.Major -eq $version.Major } | Select-Object -First 1
+            $aliases["$($intent.VersionPrefix)$($version.Major)"] = $greatest.SourceSha
         }
+        if ($intent.CreateMinorTag) {
+            $greatest = $stableVersions | Where-Object {
+                $_.Version.Major -eq $version.Major -and $_.Version.Minor -eq $version.Minor
+            } | Select-Object -First 1
+            $aliases["$($intent.VersionPrefix)$($version.Major).$($version.Minor)"] = $greatest.SourceSha
+        }
+    }
 
-        Write-Output "Partial new version: [$newVersion]"
-
-        if ($createPrerelease) {
-            Write-Output "Adding a prerelease tag to the version using the branch name [$prereleaseName]."
-            $newVersion.Prerelease = $prereleaseName
-            Write-Output "Partial new version: [$newVersion]"
-
-            if (![string]::IsNullOrEmpty($datePrereleaseFormat)) {
-                Write-Output "Using date-based prerelease: [$datePrereleaseFormat]."
-                $newVersion.Prerelease += ".$(Get-Date -Format $datePrereleaseFormat)"
-                Write-Output "Partial new version: [$newVersion]"
+    if (-not $plan.Reserved) {
+        $generateNotes = [string]::IsNullOrWhiteSpace($intent.Notes)
+        if ($whatIf) {
+            Write-Output "WhatIf: reserve annotated release tag [$tag] at [$target]"
+        } else {
+            if ($generateNotes) {
+                $request = @{ tag_name = $tag; target_commitish = $target }
+                if ($intent.PublishedBaseTag) {
+                    $request.previous_tag_name = $intent.PublishedBaseTag
+                }
+                $generated = Invoke-ReleaseGitHubWrite @writeParameters -Endpoint "repos/$targetRepository/releases/generate-notes" `
+                    -Resource "generated notes for [$tag]" -Body $request
+                if ($generated.body -isnot [string]) {
+                    throw "GitHub did not return valid generated notes for [$tag]."
+                }
+                $intent.Notes = $generated.body
             }
-
-            if ($incrementalPrerelease) {
-                $newVersion.BumpPrereleaseNumber()
+            # The exact ref is the durable reservation. Create it without force.
+            $annotation = @{
+                tag     = $tag
+                message = "Release-GHRepository intent v1`n$(ConvertTo-Json -InputObject $intent -Depth 10 -Compress)"
+                object  = $target
+                type    = 'commit'
+            }
+            $tagObject = Invoke-ReleaseGitHubWrite @writeParameters -Endpoint "repos/$targetRepository/git/tags" `
+                -Resource "tag object [$tag]" -Body $annotation
+            if ($tagObject.sha -cnotmatch '\A[0-9a-fA-F]{40}\z' -or $tagObject.tag -cne $tag -or
+                $tagObject.object.type -cne 'commit' -or $tagObject.object.sha -ine $target) {
+                throw "GitHub did not return the expected tag object for [$tag]."
+            }
+            $ref = @{ ref = "refs/tags/$tag"; sha = $tagObject.sha }
+            $reservation = Invoke-ReleaseGitHubWrite @writeParameters -Endpoint "repos/$targetRepository/git/refs" `
+                -Resource "release tag [$tag] at [$target]" -Body $ref
+            if ($reservation.ref -cne $ref.ref -or $reservation.object.type -cne 'tag' -or $reservation.object.sha -ine $ref.sha) {
+                throw "GitHub did not return the expected release tag [$tag] at [$target]."
             }
         }
     }
-    Write-Output '-------------------------------------------------'
-    Write-Output "New version:                    [$newVersion]"
-    Write-Output '-------------------------------------------------'
 
-    LogGroup "Create new release [$newVersion]" {
+    if ($plan.Reserved.Complete) {
+        Write-Output "Release [$tag] is already published at [$target]."
+    } else {
+        $releaseCreate = @('release', 'create', $tag, '--repo', $repositoryArgument, '--title', $intent.Title, '--verify-tag')
+        if (-not $createPrerelease) {
+            $releaseCreate += '--latest'
+        }
+        $releaseCreate += @('--target', $target)
         if ($createPrerelease) {
-            $releaseExists = $releases.tagName -Contains $newVersion
-            if ($releaseExists -and -not $incrementalPrerelease) {
-                Write-Output 'Release already exists, recreating.'
-                if ($whatIf) {
-                    Write-Output "WhatIf: gh release delete $newVersion --cleanup-tag --yes"
-                } else {
-                    gh release delete $newVersion --cleanup-tag --yes
-                    if ($LASTEXITCODE -ne 0) {
-                        Write-Error "Failed to delete the release [$newVersion]."
-                        exit $LASTEXITCODE
-                    }
-                }
-            }
+            $releaseCreate += '--prerelease'
+        }
 
-            # Build release creation command with options
-            $releaseCreateCommand = @('release', 'create', "$newVersion")
-
-            # Add title parameter
-            if ($usePRTitleAsReleaseName) {
-                $prTitle = $pull_request.title
-                $releaseCreateCommand += @('--title', "$prTitle")
-                Write-Output "Using PR title as release name: [$prTitle]"
-            } else {
-                $releaseCreateCommand += @('--title', "$newVersion")
-            }
-
-            # Add notes parameter
-            $notes = ''
-            if ($usePRTitleAsNotesHeading) {
-                $prTitle = $pull_request.title
-                $prNumber = $pull_request.number
-                $notes += "# $prTitle (#$prNumber)`n`n"
-            }
-            if ($usePRBodyAsReleaseNotes) {
-                $prBody = $pull_request.body
-                $notes += $prBody
-            }
-            if (-not [string]::IsNullOrWhiteSpace($notes)) {
-                $releaseCreateCommand += @('--notes', $notes)
-            } else {
-                $releaseCreateCommand += '--generate-notes'
-            }
-
-            # Add remaining parameters
-            $releaseCreateCommand += @('--target', $prHeadRef, '--prerelease')
-
-            Write-Output "gh $($releaseCreateCommand -join ' ')"
-            if (-not $whatIf) {
-                # Execute the command and capture the output
-                $releaseURL = gh @releaseCreateCommand
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Error "Failed to create the release [$newVersion]."
-                    exit $LASTEXITCODE
-                }
-            }
-
-            if ($whatIf) {
-                Write-Output 'WhatIf: gh pr comment $pull_request.number -b "The release [$newVersion] has been created."'
-            } else {
-                gh pr comment $pull_request.number -b "The release [$newVersion]($releaseURL) has been created."
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Error 'Failed to comment on the pull request.'
-                    exit $LASTEXITCODE
-                }
+        if ($whatIf) {
+            $releaseCreate += if ($generateNotes) { '--generate-notes' } else { '--notes-file <release-notes>' }
+            Write-Output "WhatIf: gh $($releaseCreate -join ' ')"
+            if ($createPrerelease) {
+                Write-Output "WhatIf: gh pr comment $($pullRequest.number) --repo $repositoryArgument"
             }
         } else {
-            # Build release creation command with options
-            $releaseCreateCommand = @('release', 'create', "$newVersion")
-
-            # Add title parameter
-            if ($usePRTitleAsReleaseName) {
-                $prTitle = $pull_request.title
-                $releaseCreateCommand += @('--title', "$prTitle")
-                Write-Output "Using PR title as release name: [$prTitle]"
-            } else {
-                $releaseCreateCommand += @('--title', "$newVersion")
-            }
-
-            # Add notes parameter
-            $notes = ''
-            if ($usePRTitleAsNotesHeading) {
-                $prTitle = $pull_request.title
-                $prNumber = $pull_request.number
-                $notes += "# $prTitle (#$prNumber)`n`n"
-            }
-            if ($usePRBodyAsReleaseNotes) {
-                $prBody = $pull_request.body
-                $notes += $prBody
-            }
-            if (-not [string]::IsNullOrWhiteSpace($notes)) {
-                $releaseCreateCommand += @('--notes', $notes)
-            } else {
-                $releaseCreateCommand += '--generate-notes'
-            }
-
-            Write-Output "gh $($releaseCreateCommand -join ' ')"
-            if (-not $whatIf) {
-                gh @releaseCreateCommand
+            $notesPath = [IO.Path]::GetTempFileName()
+            try {
+                [IO.File]::WriteAllText($notesPath, $intent.Notes)
+                $releaseUrl = gh @releaseCreate --notes-file $notesPath
                 if ($LASTEXITCODE -ne 0) {
-                    Write-Error "Failed to create the release [$newVersion]."
-                    exit $LASTEXITCODE
+                    throw "Failed to create release [$tag]. gh exited with code [$LASTEXITCODE]."
                 }
+            } finally {
+                [IO.File]::Delete($notesPath)
             }
-
-            if ($createMajorTag) {
-                $majorTag = ('{0}{1}' -f $newVersion.Prefix, $newVersion.Major)
-                if ($whatIf) {
-                    Write-Output "WhatIf: git tag -f $majorTag 'main'"
-                } else {
-                    git tag -f $majorTag 'main'
-                    if ($LASTEXITCODE -ne 0) {
-                        Write-Error "Failed to create major tag [$majorTag]."
-                        exit $LASTEXITCODE
-                    }
-                }
-            }
-
-            if ($createMinorTag) {
-                $minorTag = ('{0}{1}.{2}' -f $newVersion.Prefix, $newVersion.Major, $newVersion.Minor)
-                if ($whatIf) {
-                    Write-Output "WhatIf: git tag -f $minorTag 'main'"
-                } else {
-                    git tag -f $minorTag 'main'
-                    if ($LASTEXITCODE -ne 0) {
-                        Write-Error "Failed to create minor tag [$minorTag]."
-                        exit $LASTEXITCODE
-                    }
-                }
-            }
-
-            if ($whatIf) {
-                Write-Output 'WhatIf: git push origin --tags --force'
-            } else {
-                git push origin --tags --force
+            $encodedTag = [uri]::EscapeDataString($tag)
+            $receipt = Invoke-ReleaseGitHubRead @writeParameters -Endpoint "repos/$targetRepository/releases/tags/$encodedTag" `
+                -Resource "published release [$tag]"
+            Assert-ReleaseReceipt -Release $receipt -Intent $intent
+            if ($createPrerelease) {
+                gh pr comment $pullRequest.number --repo $repositoryArgument --body "The release [$tag]($releaseUrl) has been created."
                 if ($LASTEXITCODE -ne 0) {
-                    Write-Error 'Failed to push tags.'
-                    exit $LASTEXITCODE
+                    Write-GitHubWarning "Release [$tag] is published, but the pull request comment failed. gh exited with code [$LASTEXITCODE]."
                 }
             }
+            Write-GitHubNotice -Title 'Release created' -Message $tag
         }
     }
-    Write-GitHubNotice -Title 'Release created' -Message $newVersion
+
+    foreach ($alias in $aliases.Keys) {
+        $aliasTarget = $aliases[$alias]
+        $previousAlias = $plan.History.Tags[$alias]
+        if ($previousAlias.commit.sha -ieq $aliasTarget) {
+            continue
+        }
+        if ($whatIf) {
+            Write-Output "WhatIf: set moving alias [$alias] to [$aliasTarget]"
+        } elseif ($previousAlias) {
+            $endpoint = "repos/$targetRepository/git/refs/tags/$([uri]::EscapeDataString($alias))"
+            $null = Invoke-ReleaseGitHubWrite @writeParameters -Endpoint $endpoint -Method 'PATCH' `
+                -Resource "moving alias [$alias]" -Body @{ sha = $aliasTarget; force = $true }
+        } else {
+            $null = Invoke-ReleaseGitHubWrite @writeParameters -Endpoint "repos/$targetRepository/git/refs" `
+                -Resource "moving alias [$alias]" -Body @{ ref = "refs/tags/$alias"; sha = $aliasTarget }
+        }
+    }
 } else {
     Write-Output 'Skipping release creation.'
 }
 
-LogGroup 'List prereleases using the same name' {
-    $prereleasesToCleanup = $releases | Where-Object { $_.tagName -like "*$prereleaseName*" }
-    $prereleasesToCleanup | Select-Object -Property name, publishedAt, isPrerelease, isLatest | Format-Table | Out-String
-}
-
-if ((($closedPullRequest -or $createRelease) -and $autoCleanup) -or $whatIf) {
-    LogGroup "Cleanup prereleases for [$prereleaseName]" {
-        foreach ($rel in $prereleasesToCleanup) {
-            $relTagName = $rel.tagName
-            Write-Output "Deleting prerelease:            [$relTagName]."
-            if ($whatIf) {
-                Write-Output "WhatIf: gh release delete $($rel.tagName) --cleanup-tag --yes"
-            } else {
-                gh release delete $rel.tagName --cleanup-tag --yes
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Error "Failed to delete release [$relTagName]."
-                    exit $LASTEXITCODE
-                }
-            }
+foreach ($release in $plan.Cleanup) {
+    $deleteArguments = @('release', 'delete', $release.tagName, '--yes', '--repo', $repositoryArgument)
+    if ($whatIf) {
+        Write-Output "WhatIf: gh $($deleteArguments -join ' ')"
+    } else {
+        gh @deleteArguments
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to clean up prerelease [$($release.tagName)]. gh exited with code [$LASTEXITCODE]."
         }
     }
 }
