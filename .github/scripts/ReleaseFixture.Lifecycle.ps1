@@ -44,9 +44,14 @@ function Assert-ReleaseFixtureRuntimeProtection {
     $ids = @($rules | ForEach-Object { $_['ruleset_id'] } | Sort-Object -Unique)
     $updates = @($rules | Where-Object { $_['type'] -ceq 'update' })
     if ($ids.Count -ne 1 -or $ids[0] -notmatch '\A[1-9][0-9]*\z' -or
-        $updates.Count -ne 1 -or $updates[0]['parameters']?['update_allows_fetch_and_merge'] -cne $false -or
-        'deletion' -cnotin $rules.type) {
+        $updates.Count -ne 1 -or 'deletion' -cnotin $rules.type) {
         throw 'The runtime main branch must have one active ruleset that restricts updates and deletion.'
+    }
+    # GitHub omits parameters for the default restriction, which does not allow fetch and merge.
+    $parameters = $updates[0]['parameters']
+    if ($null -ne $parameters -and
+        ($parameters -isnot [System.Collections.IDictionary] -or $parameters['update_allows_fetch_and_merge'] -cne $false)) {
+        throw 'The runtime main branch update rule must not allow fetch and merge.'
     }
     $path = "$fixtureApi/rulesets/$($ids[0])"
     $owner = Invoke-ReleaseFixtureRequest -Path $path

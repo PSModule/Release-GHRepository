@@ -31,6 +31,7 @@ Describe 'The producer-owned fixture lifecycle' {
             repoId      = 1477027955L
             initParents = @()
             oldRules    = $false
+            updateRule  = @{ type = 'update'; ruleset_id = 95 }
             immutable   = $false
             releases    = [System.Collections.Generic.List[object]]::new()
             tags        = [System.Collections.Generic.List[object]]::new()
@@ -64,7 +65,7 @@ Describe 'The producer-owned fixture lifecycle' {
                         @{ type = 'deletion'; ruleset_id = 28567988 }
                         return
                     }
-                    @{ type = 'update'; ruleset_id = 95; parameters = @{ update_allows_fetch_and_merge = $false } }
+                    $state.updateRule
                     @{ type = 'deletion'; ruleset_id = 95 }
                 }
                 "$api/rulesets/95" {
@@ -275,6 +276,13 @@ Describe 'The producer-owned fixture lifecycle' {
         $state.bypass = 15368
         { Invoke-ReleaseFixtureLifecycle -Stage Run -Directory $folder -Confirm:$false } |
             Should -Throw -ExpectedMessage '*only fixture ruleset bypass actor*'
+        $state.writes.Count | Should -Be 0
+    }
+
+    It 'refuses a runtime rule that allows updates through fetch and merge' {
+        $state.updateRule.parameters = @{ update_allows_fetch_and_merge = $true }
+        { Invoke-ReleaseFixtureLifecycle -Stage Run -Directory $folder -Confirm:$false } |
+            Should -Throw -ExpectedMessage '*must not allow fetch and merge*'
         $state.writes.Count | Should -Be 0
     }
 
