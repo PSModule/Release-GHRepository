@@ -29,6 +29,9 @@ Describe 'The hosted fixture lifecycle' {
         Mock -ModuleName ReleaseFixture -CommandName Wait-ReleaseFixtureIdle {}
         Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureRequest {
             if ($Path -like '*/labels/*') { return @{ name = [uri]::UnescapeDataString(($Path -split '/')[-1]) } }
+            if ($Path -like '*/releases/latest') { return @{ id = 469899766; tag_name = 'v0.0.1' } }
+            if ($Path -like '*/releases') { return @{ id = 469899766; tag_name = 'v0.0.1' } }
+            if ($Path -like '*/compare/*') { return @{ status = 'ahead'; merge_base_commit = @{ sha = '85c5a611586dfaba8d646de475db82468b952048' } } }
             if ($Path -like '*/check-runs?per_page=1') { return @{ check_runs = @() } }
             if ($Path -like '*/actions/artifacts/*') {
                 return @{ id = 24; name = 'release-fixture-evidence-100-1'; expired = $false; workflow_run = @{ id = 100 } }
@@ -55,6 +58,33 @@ Describe 'The hosted fixture lifecycle' {
         Should -Invoke -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureLegacyScenario -Times 0 -Exactly
         Should -Invoke -ModuleName ReleaseFixture -CommandName Reset-ReleaseFixtureRuntime -Times 0 -Exactly
         Test-Path -LiteralPath (Join-Path -Path $folder -ChildPath 'batch.json') | Should -BeFalse
+    }
+
+    It 'runs the eight published cases without a candidate and plans cleanup for that batch' {
+        Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureLegacyScenario {
+            $state.events.Add($Scenario)
+            $number = $state.events.Count + 100
+            $source = '{0:x40}' -f $number
+            $activity = if ($Scenario -ceq 'legacy-prerelease') { 'labeled' } else { 'closed' }
+            if ($activity -ceq 'closed') { $state.head = $source }
+            @{
+                case   = @{
+                    number = $number; candidate = '750abed0ecab02394554b610dc3aa191e75e3248'
+                    scenario = $Scenario; source = $source; event = 'pull_request'; activity = $activity
+                }
+                report = @{ tag = $null }
+            }
+        }
+        Invoke-ReleaseFixtureLifecycle -Stage Legacy -Directory $folder -Confirm:$false
+        Invoke-ReleaseFixtureLifecycle -Stage Plan -Directory $folder -Confirm:$false
+        $batch = Get-Content -LiteralPath (Join-Path -Path $folder -ChildPath 'batch.json') -Raw | ConvertFrom-Json -AsHashtable
+        $batch.candidate | Should -BeNullOrEmpty
+        $batch.cases.Count | Should -Be 8
+        $batch.main | Should -BeExactly $state.head
+        $state.events.ToArray() | Should -Be @(
+            'Inventory', 'legacy-no-release', 'legacy-auto-off', 'legacy-patch', 'legacy-minor', 'legacy-auto-on',
+            'legacy-settings', 'legacy-major', 'legacy-prerelease'
+        )
     }
 
     It 'runs the two case matrices in order from the verified predecessors with distinct IDs' {
@@ -100,7 +130,8 @@ Describe 'The hosted fixture lifecycle' {
             $state.head = $script:tested
             $null = New-Item -Path $folder -ItemType Directory
             $batch = @{
-                main = $script:tested; init = $script:base; candidate = $script:candidate; run = '100'; attempt = '1'; cases = @()
+                main = $script:tested; init = $script:base; candidate = $script:candidate; run = '100'; attempt = '1'
+                baseline = 'historical'; cases = @()
             }
             $batch | ConvertTo-Json | Set-Content -LiteralPath (Join-Path -Path $folder -ChildPath 'batch.json')
             @{ main = $script:tested; remove = @(@{ releaseId = 123 }) } | ConvertTo-Json |
@@ -129,6 +160,78 @@ Describe 'The hosted fixture lifecycle' {
                 Should -Throw -ExpectedMessage '*Inventory drifted*'
             $state.events.Count | Should -Be 0
         }
+    }
+}
+
+Describe 'Preparing the runtime from the deployed producer seed' {
+    BeforeEach {
+        $script:bootstrap = @{
+            init = $null; runtime = $null; bodies = [System.Collections.Generic.List[object]]::new()
+        }
+        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeContext { @{ event = 'workflow_dispatch' } }
+        Mock -ModuleName ReleaseFixture -CommandName Assert-ReleaseFixtureRepository {}
+        Mock -ModuleName ReleaseFixture -CommandName Assert-ReleaseFixtureRuntimeProtection {}
+        Mock -ModuleName ReleaseFixture -CommandName Assert-ReleaseFixtureCleanupIdle {}
+        Mock -ModuleName ReleaseFixture -CommandName Wait-ReleaseFixtureIdle {}
+        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureStartBaseline { 'rollout' }
+        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureMain { $script:base }
+        Mock -ModuleName ReleaseFixture -CommandName Assert-ReleaseFixtureSeed {
+            if ($PassThru) {
+                @{
+                    sha  = 'd' * 40
+                    tree = @(
+                        @{ path = 'tests/cases/401-1.json'; type = 'blob' }
+                        @{ path = '.github/workflows/Release-Test.yml'; type = 'blob' }
+                    )
+                }
+            }
+        }
+        Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureRequest {
+            if ($Path -like '*/compare/*') { return @{ status = 'ahead'; merge_base_commit = @{ sha = $script:base } } }
+            $ref = switch -Wildcard ($Path) {
+                '*/matching-refs/heads/release-fixture-init' { 'init' }
+                '*/matching-refs/heads/release-fixture-runtime' { 'runtime' }
+            }
+            if ($ref) {
+                if ($script:bootstrap[$ref]) {
+                    @{ ref = "refs/heads/release-fixture-$ref"; object = @{ type = 'commit'; sha = $script:bootstrap[$ref] } }
+                }
+                return
+            }
+            if ($Method -cne 'POST') { throw "Unexpected request: $Method $Path" }
+            $script:bootstrap.bodies.Add($Body)
+            switch -Wildcard ($Path) {
+                '*/git/trees' { @{ sha = 'e' * 40 } }
+                '*/git/commits' { @{ sha = $script:tested; tree = @{ sha = $Body.tree }; parents = @(@{ sha = $script:base }) } }
+                '*/git/refs' {
+                    $branch = ($Body.ref -split '-')[-1]
+                    $script:bootstrap[$branch] = $Body.sha
+                    @{ ref = $Body.ref; object = @{ type = 'commit'; sha = $Body.sha } }
+                }
+                default { throw "Unexpected write: $Path" }
+            }
+        }
+    }
+
+    It 'creates only the two fixed refs from a derived tree that omits old case files' {
+        Invoke-ReleaseFixtureLifecycle -Stage Prepare -Directory $TestDrive -Confirm:$false
+        $script:bootstrap.bodies.Count | Should -Be 4
+        $script:bootstrap.bodies[0].tree.path | Should -BeExactly 'tests/cases/401-1.json'
+        $script:bootstrap.bodies[1].parents | Should -Be $script:base
+        $script:bootstrap.bodies[2].ref | Should -BeExactly 'refs/heads/release-fixture-init'
+        $script:bootstrap.bodies[3].ref | Should -BeExactly 'refs/heads/release-fixture-runtime'
+        $script:bootstrap.runtime | Should -BeExactly $script:tested
+
+        Invoke-ReleaseFixtureLifecycle -Stage Prepare -Directory $TestDrive -Confirm:$false
+        $script:bootstrap.bodies.Count | Should -Be 4
+    }
+
+    It 'never overwrites an existing runtime with an unrelated head' {
+        $script:bootstrap.init = $script:base
+        $script:bootstrap.runtime = $script:tested
+        { Invoke-ReleaseFixtureLifecycle -Stage Prepare -Directory $TestDrive -Confirm:$false } |
+            Should -Throw -ExpectedMessage '*existing runtime*'
+        $script:bootstrap.bodies.Count | Should -Be 0
     }
 }
 

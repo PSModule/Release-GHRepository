@@ -9,14 +9,15 @@
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    # Test the legacy or candidate cases, prepare the cleanup evidence, or restore the runtime.
+    # Prepare the refs, run cases, verify cleanup evidence, or restore the runtime.
     [Parameter(Mandatory)]
-    [ValidateSet('Legacy', 'Candidate', 'Plan', 'Cleanup')]
+    [ValidateSet('Prepare', 'Legacy', 'Candidate', 'Plan', 'Cleanup')]
     [string] $Stage,
 
     # The exact SHA from the producer candidate check.
     [Parameter()]
-    [string] $Candidate,
+    [AllowEmptyString()]
+    [string] $Candidate = '',
 
     # The retained artifact ID from the evidence upload step.
     [Parameter()]

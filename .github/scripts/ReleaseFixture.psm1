@@ -577,6 +577,7 @@ function Assert-ReleaseFixtureSeed {
         .EXAMPLE
         Assert-ReleaseFixtureSeed -Main ('a' * 40)
     #>
+    [OutputType([System.Collections.IDictionary])]
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
@@ -589,7 +590,11 @@ function Assert-ReleaseFixtureSeed {
 
         # The init snapshot must not contain any runtime case files.
         [Parameter()]
-        [switch] $WithoutCases
+        [switch] $WithoutCases,
+
+        # Return the verified Git tree for init preparation.
+        [Parameter()]
+        [switch] $PassThru
     )
 
     $laneInfo = Get-ReleaseFixtureLane -Name $Lane
@@ -621,6 +626,9 @@ function Assert-ReleaseFixtureSeed {
         if ($drifted.Count) { $problems += "drifted: $($drifted -join ', ')" }
         if ($unexpected.Count) { $problems += "unexpected: $($unexpected -join ', ')" }
         throw "The trusted files of fixture main at $Main do not match the versioned seed ($($problems -join '; '))."
+    }
+    if ($PassThru) {
+        $tree
     }
 }
 
@@ -2167,6 +2175,10 @@ function Get-ReleaseFixtureCleanupInventory {
         [Parameter(Mandatory)]
         [object[]] $Tag,
 
+        # Releases that remain in the fixture are not subject to the deletion checks.
+        [Parameter()]
+        [string[]] $RetainedTags = @($historicalTag),
+
         [Parameter()]
         [switch] $Runtime
     )
@@ -2188,7 +2200,7 @@ function Get-ReleaseFixtureCleanupInventory {
             $match[0]['prerelease'] -isnot [bool] -or $match[0].prerelease -ne $item.prerelease) {
             throw "Expected release $($item.releaseId) for $($item.tag) with its recorded release type."
         }
-        if ($item.tag -cne $historicalTag -and ($match[0]['immutable'] -isnot [bool] -or $match[0].immutable -or
+        if ($item.tag -cnotin $RetainedTags -and ($match[0]['immutable'] -isnot [bool] -or $match[0].immutable -or
                 $match[0]['assets'] -isnot [array] -or $match[0].assets.Count -ne 0)) {
             throw "Release $($item.releaseId) is immutable, has assets, or returned incomplete release metadata."
         }
@@ -2288,9 +2300,17 @@ function Invoke-ReleaseFixtureCleanup {
     } else {
         Get-ReleaseFixtureCleanupRollout -Cases $cases
     }
+    $baseline = @{ releaseId = $historicalReleaseId; tag = $historicalTag; commit = $historicalCommit; prerelease = $false }
+    $retained = @($baseline)
+    if ($Runtime) {
+        $retained = (Get-ReleaseFixtureRuntimeBaseline -Name $batch.baseline).releases
+    }
     $tagNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $remove = @(foreach ($item in $cases) {
             if ($null -ne $item.report.tag) {
+                if ($item.report.tag -cin $retained.tag -or $item.releaseId -in $retained.releaseId) {
+                    throw "The batch cannot remove retained release $($item.releaseId) or tag $($item.report.tag)."
+                }
                 if (-not $tagNames.Add($item.report.tag)) {
                     throw "More than one case reports tag $($item.report.tag)."
                 }
@@ -2302,16 +2322,17 @@ function Invoke-ReleaseFixtureCleanup {
                 }
             }
         })
-    $baseline = @{ releaseId = $historicalReleaseId; tag = $historicalTag; commit = $historicalCommit; prerelease = $false }
-    $remainingReleases = @($baseline) + $remove
+    $remainingReleases = $retained + $remove
     $remainingTags = $remainingReleases
-    $inventoryCheck = @{ Main = $batch.main; Release = $remainingReleases; Tag = $remainingTags; Runtime = $Runtime }
+    $inventoryCheck = @{
+        Main = $batch.main; Release = $remainingReleases; Tag = $remainingTags; RetainedTags = $retained.tag; Runtime = $Runtime
+    }
     $inventory = Get-ReleaseFixtureCleanupInventory @inventoryCheck
     $plan = [ordered]@{
         repository   = $fixtureRepo
         repositoryId = $fixtureId
         main         = $batch.main
-        baseline     = $baseline
+        baseline     = if ($Runtime) { $retained } else { $baseline }
         cases        = $cases
         rollout      = $rollout
         remove       = $remove

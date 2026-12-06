@@ -18,10 +18,14 @@ on: # zizmor: ignore[dangerous-triggers]
           - skip
           - ci-failure
       candidate_pr:
-        description: Open producer pull request number. Omit to test the dispatch commit if it supports the fixture contract.
+        description: Open producer PR for candidate tests. Omit in lifecycle mode to test the published action only.
         type: string
       lifecycle:
-        description: Run all cases and restore the initialized fixture. Requires the prepared runtime default branch.
+        description: Run the published-action matrix and restore init. Optionally run a candidate matrix too.
+        type: boolean
+        default: false
+      prepare_runtime:
+        description: Create the protected init and runtime refs from the deployed seed. Do not run cases.
         type: boolean
         default: false
       fixture_pr:
@@ -47,7 +51,7 @@ jobs:
     if: >-
       github.repository == 'PSModule/Release-GHRepository' &&
       github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.fixture_pr == '') ||
+      ((github.event_name == 'workflow_dispatch' && (inputs.fixture_pr == '' || inputs.prepare_runtime)) ||
       (github.event_name == 'workflow_run' &&
       vars.RELEASE_FIXTURE_PR_TESTS == 'true' &&
       github.event.workflow_run.event == 'pull_request' &&
@@ -62,11 +66,18 @@ jobs:
       pull-requests: read
     env:
       FIXTURE_LIFECYCLE: ${{ inputs.lifecycle || vars.RELEASE_FIXTURE_LIFECYCLE == 'true' }}
+      FIXTURE_PREPARE: ${{ inputs.prepare_runtime == true }}
     steps:
       - name: Confirm the exact repository and ref
+        env:
+          CANDIDATE_PR: ${{ inputs.candidate_pr }}
+          FIXTURE_PR: ${{ inputs.fixture_pr }}
         run: |
           if ($env:GITHUB_REPOSITORY -cne 'PSModule/Release-GHRepository' -or $env:GITHUB_REF -cne 'refs/heads/main') {
               throw 'This workflow can run only on PSModule/Release-GHRepository main.'
+          }
+          if ($env:FIXTURE_PREPARE -ceq 'true' -and ($env:CANDIDATE_PR -or $env:FIXTURE_PR)) {
+              throw 'Leave candidate_pr and fixture_pr empty when preparing the runtime.'
           }
 
       - name: Check out the trusted workflow commit
@@ -77,6 +88,9 @@ jobs:
 
       - name: Resolve the candidate SHA and check the fixture contract
         id: candidate
+        if: >-
+          env.FIXTURE_PREPARE != 'true' &&
+          (env.FIXTURE_LIFECYCLE != 'true' || github.event_name == 'workflow_run' || inputs.candidate_pr != '')
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_PR: ${{ inputs.candidate_pr }}
@@ -93,8 +107,16 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
+      - name: Prepare the fixed fixture refs without changing the default branch
+        if: env.FIXTURE_PREPARE == 'true'
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ steps.fixture-token.outputs.token }}
+          RELEASE_FIXTURE_READ_TOKEN: ${{ secrets.RELEASE_FIXTURE_READ_TOKEN || github.token }}
+        run: ./.github/scripts/Invoke-ReleaseFixtureLifecycle.ps1 -Stage Prepare
+
       - name: Run the case, merge it with the fixture token, and verify both reports
-        if: env.FIXTURE_LIFECYCLE != 'true'
+        if: env.FIXTURE_PREPARE != 'true' && env.FIXTURE_LIFECYCLE != 'true'
         timeout-minutes: 35
         env:
           GH_TOKEN: ${{ steps.fixture-token.outputs.token }}
@@ -104,7 +126,7 @@ jobs:
 
       - name: Verify init and run the legacy matrix
         id: legacy
-        if: env.FIXTURE_LIFECYCLE == 'true'
+        if: env.FIXTURE_PREPARE != 'true' && env.FIXTURE_LIFECYCLE == 'true'
         timeout-minutes: 50
         env:
           GH_TOKEN: ${{ steps.fixture-token.outputs.token }}
@@ -114,7 +136,7 @@ jobs:
 
       - name: Refresh the fixture token for the candidate matrix
         id: candidate-token
-        if: steps.legacy.outcome == 'success'
+        if: steps.legacy.outcome == 'success' && steps.candidate.outputs.sha != ''
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.SHELLY_CLIENT_ID }}
@@ -125,7 +147,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Run all cases for the exact candidate
-        if: steps.legacy.outcome == 'success'
+        if: steps.candidate-token.outcome == 'success'
         timeout-minutes: 50
         env:
           GH_TOKEN: ${{ steps.candidate-token.outputs.token }}
@@ -176,6 +198,7 @@ jobs:
     name: Verify the fixture push report
     if: >-
       github.event_name == 'workflow_dispatch' &&
+      inputs.prepare_runtime != true &&
       github.repository == 'PSModule/Release-GHRepository' &&
       github.ref == 'refs/heads/main' &&
       inputs.fixture_pr != ''

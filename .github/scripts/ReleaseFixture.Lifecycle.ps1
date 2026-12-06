@@ -23,6 +23,107 @@ function Get-ReleaseFixtureRuntimeContext {
         run      = $env:GITHUB_RUN_ID
         attempt  = $env:GITHUB_RUN_ATTEMPT
         artifact = "release-fixture-evidence-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+        event    = $env:GITHUB_EVENT_NAME
+    }
+}
+
+function Get-ReleaseFixtureRuntimeBaseline {
+    <#
+        .SYNOPSIS
+        Get the exact release and tag inventory to keep through a batch.
+    #>
+    [OutputType([hashtable])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('historical', 'rollout')]
+        [string] $Name
+    )
+
+    $stable = @{ releaseId = $historicalReleaseId; tag = $historicalTag; commit = $historicalCommit; prerelease = $false }
+    $releases = @($stable)
+    if ($Name -ceq 'rollout') {
+        # Retain the original live matrix as evidence. It is not part of any new batch.
+        $stable = @{ releaseId = 471066726L; tag = 'v1.0.0'; commit = '007345c16cac6b0cbc7fd9905643cba611afba58'; prerelease = $false }
+        $releases += @(
+            @{ releaseId = 471054974L; tag = 'v0.0.2'; commit = '5947b3e2613cb1e9468e251b6aae6ff443d1dc7c'; prerelease = $false }
+            @{ releaseId = 471058334L; tag = 'v0.1.0'; commit = '66bd7b8f3b16eeae79f35734ed021a993eca6cb4'; prerelease = $false }
+            @{ releaseId = 471060885L; tag = 'v0.1.1'; commit = '7b232f4243932fbec16d804df3f54a5c2bcdd75d'; prerelease = $false }
+            @{ releaseId = 471063323L; tag = 'v0.1.2'; commit = 'ef779992fb738052c194c1fbbcef4ae3d88093e5'; prerelease = $false }
+            $stable
+            @{
+                releaseId = 471068158L; tag = 'v1.0.1-releasefixture476351311291.1'; prerelease = $true
+                commit = '59217baa62448933c8d57ec3cfec02f6f3d90bb8'
+            }
+        )
+    }
+    @{ releases = $releases; stable = $stable }
+}
+
+function Get-ReleaseFixtureStartBaseline {
+    <#
+        .SYNOPSIS
+        Select and verify one of the approved baselines before a fixture write.
+    #>
+    [OutputType([string])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Main,
+
+        [Parameter()]
+        [switch] $Runtime
+    )
+
+    $count = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/releases" -Paged).Count
+    $name = switch ($count) {
+        1 { 'historical' }
+        7 { 'rollout' }
+        default { throw 'The fixture inventory does not match either approved baseline.' }
+    }
+    $baseline = Get-ReleaseFixtureRuntimeBaseline -Name $name
+    $inventory = @{
+        Main = $Main; Release = $baseline.releases; Tag = $baseline.releases; RetainedTags = $baseline.releases.tag; Runtime = $Runtime
+    }
+    $null = Get-ReleaseFixtureCleanupInventory @inventory
+    $latest = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/releases/latest"
+    if ($latest['id'] -ne $baseline.stable.releaseId -or $latest['tag_name'] -cne $baseline.stable.tag) {
+        throw "The fixture's latest stable release does not match the $name baseline."
+    }
+    $start = $baseline.stable.commit
+    if ($Main -cne $start) {
+        $comparison = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/compare/$start...$Main"
+        if ($comparison['status'] -cne 'ahead' -or $comparison['merge_base_commit']?['sha'] -cne $start) {
+            throw "Fixture setup does not descend from the retained stable release $($baseline.stable.tag)."
+        }
+    }
+    $name
+}
+
+function Assert-ReleaseFixtureRuntimeProtection {
+    <#
+        .SYNOPSIS
+        Require protected historical and init refs and a resettable runtime ref.
+    #>
+    [CmdletBinding()]
+    param()
+
+    $rules = @{
+        main           = @('deletion', 'non_fast_forward')
+        $initBranch    = @('update', 'deletion', 'non_fast_forward')
+        $runtimeBranch = @('update')
+    }
+    foreach ($branch in $rules.Keys) {
+        $effective = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/rules/branches/$branch" -Paged |
+                ForEach-Object { $_['type'] })
+        foreach ($rule in $rules[$branch]) {
+            if ($rule -cnotin $effective) {
+                throw "Fixture branch '$branch' lacks the required '$rule' rule. Do not start or reset the runtime."
+            }
+        }
+        if ($branch -ceq $runtimeBranch -and 'non_fast_forward' -cin $effective) {
+            throw 'The fixture runtime has a non-fast-forward rule. Do not start a batch that cannot be reset.'
+        }
     }
 }
 
@@ -36,23 +137,7 @@ function Get-ReleaseFixtureRuntimeInit {
     param()
 
     Assert-ReleaseFixtureRepository -Runtime
-    $rules = @{
-        main           = @('deletion', 'non_fast_forward')
-        $initBranch    = @('update', 'deletion', 'non_fast_forward')
-        $runtimeBranch = @('update')
-    }
-    foreach ($branch in $rules.Keys) {
-        $effective = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/rules/branches/$branch" -Paged |
-                ForEach-Object { $_['type'] })
-        foreach ($rule in $rules[$branch]) {
-            if ($rule -cnotin $effective) {
-                throw "Fixture branch '$branch' lacks the required '$rule' rule. Do not start or reset the runtime."
-            }
-            if ($branch -ceq $runtimeBranch -and 'non_fast_forward' -cin $effective) {
-                throw 'The fixture runtime has a non-fast-forward rule. Do not start a batch that cannot be reset.'
-            }
-        }
-    }
+    Assert-ReleaseFixtureRuntimeProtection
     $init = Get-ReleaseFixtureMain -RepositoryApi $fixtureApi -Branch $initBranch
     Assert-ReleaseFixtureSeed -Main $init -WithoutCases
     $comparison = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/compare/$historicalCommit...$init"
@@ -60,6 +145,111 @@ function Get-ReleaseFixtureRuntimeInit {
         throw 'Fixture init must descend from the retained historical release source.'
     }
     $init
+}
+
+function Get-ReleaseFixtureBootstrapRef {
+    <#
+        .SYNOPSIS
+        Read one of the two fixed setup refs, which can be absent before cutover.
+    #>
+    [OutputType([string])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('release-fixture-init', 'release-fixture-runtime')]
+        [string] $Branch
+    )
+
+    $refs = @(Invoke-ReleaseFixtureRequest -Path "$fixtureApi/git/matching-refs/heads/$Branch" -Paged)
+    if ($refs.Count -eq 0) {
+        return
+    }
+    if ($refs.Count -ne 1 -or $refs[0].ref -cne "refs/heads/$Branch" -or
+        $refs[0].object.type -cne 'commit' -or $refs[0].object.sha -cnotmatch $shaPattern) {
+        throw "Unexpected ref returned during fixture preparation: $Branch"
+    }
+    $refs[0].object.sha
+}
+
+function Initialize-ReleaseFixtureRuntime {
+    <#
+        .SYNOPSIS
+        Create the fixed setup refs from the verified seed without moving an existing ref.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    Assert-ReleaseFixtureRepository
+    Assert-ReleaseFixtureRuntimeProtection
+    Wait-ReleaseFixtureIdle
+    Assert-ReleaseFixtureCleanupIdle -Runtime
+    $main = Get-ReleaseFixtureMain -RepositoryApi $fixtureApi
+    $baselineName = Get-ReleaseFixtureStartBaseline -Main $main
+    $tree = Assert-ReleaseFixtureSeed -Main $main -PassThru
+    $init = Get-ReleaseFixtureBootstrapRef -Branch $initBranch
+    $runtime = Get-ReleaseFixtureBootstrapRef -Branch $runtimeBranch
+    if ($runtime -and $runtime -cne $init) {
+        throw 'The existing runtime does not match init. Preparation never moves an existing ref.'
+    }
+    if (-not $PSCmdlet.ShouldProcess($fixtureRepo, 'Prepare the fixed fixture refs')) {
+        return
+    }
+    if (-not $init) {
+        $init = $main
+        $remove = @(foreach ($entry in $tree['tree']) {
+                if ($entry['type'] -ceq 'blob' -and $entry['path'] -cmatch $casePathPattern) {
+                    @{ path = $entry['path']; mode = '100644'; type = 'blob'; sha = $null }
+                }
+            })
+        if ($remove.Count -gt 0) {
+            if ($tree['sha'] -cnotmatch $shaPattern) {
+                throw 'GitHub did not return the verified historical tree SHA.'
+            }
+            $newTree = Invoke-ReleaseFixtureRequest -Method POST -Path "$fixtureApi/git/trees" -Body @{
+                base_tree = $tree.sha
+                tree      = $remove
+            }
+            if ($newTree['sha'] -cnotmatch $shaPattern) { throw 'GitHub did not create the case-free init tree.' }
+            $commit = Invoke-ReleaseFixtureRequest -Method POST -Path "$fixtureApi/git/commits" -Body @{
+                message = 'Initialize the release fixture runtime'
+                tree    = $newTree.sha
+                parents = @($main)
+            }
+            if ($commit['sha'] -cnotmatch $shaPattern -or $commit['tree']?['sha'] -cne $newTree.sha -or
+                $commit['parents'] -isnot [array] -or $commit.parents.Count -ne 1 -or $commit.parents[0]['sha'] -cne $main) {
+                throw 'GitHub did not create init from the verified tree and historical parent.'
+            }
+            $init = $commit.sha
+        }
+    }
+    Assert-ReleaseFixtureSeed -Main $init -WithoutCases
+    if ($init -cne $main) {
+        $comparison = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/compare/$main...$init"
+        if ($comparison['status'] -cne 'ahead' -or $comparison['merge_base_commit']?['sha'] -cne $main) {
+            throw 'The fixture init must descend from the verified historical main.'
+        }
+    }
+    Assert-ReleaseFixtureRepository
+    Assert-ReleaseFixtureRuntimeProtection
+    Assert-ReleaseFixtureCleanupIdle -Runtime
+    if ((Get-ReleaseFixtureStartBaseline -Main $main) -cne $baselineName) {
+        throw 'The retained baseline changed during preparation.'
+    }
+    foreach ($branch in $initBranch, $runtimeBranch) {
+        $existing = Get-ReleaseFixtureBootstrapRef -Branch $branch
+        if ($existing -ceq $init) { continue }
+        if ($existing) { throw "Fixture ref '$branch' moved during preparation." }
+        $ref = "refs/heads/$branch"
+        $created = Invoke-ReleaseFixtureRequest -Method POST -Path "$fixtureApi/git/refs" -Body @{ ref = $ref; sha = $init }
+        if ($created['ref'] -cne $ref -or $created['object']?['type'] -cne 'commit' -or $created['object']?['sha'] -cne $init) {
+            throw "GitHub did not create $ref at $init."
+        }
+    }
+    if ((Get-ReleaseFixtureBootstrapRef -Branch $initBranch) -cne $init -or
+        (Get-ReleaseFixtureBootstrapRef -Branch $runtimeBranch) -cne $init) {
+        throw 'The fixture setup refs do not both point to the verified init commit.'
+    }
+    Write-Information -MessageData "Prepared fixture init and runtime at $init. The default branch did not change." -InformationAction Continue
 }
 
 function Assert-ReleaseFixtureRuntimeBatch {
@@ -74,10 +264,12 @@ function Assert-ReleaseFixtureRuntimeBatch {
     )
 
     $context = Get-ReleaseFixtureRuntimeContext
-    if ($Batch.Count -ne 6 -or $Batch['run'] -cne $context.run -or $Batch['attempt'] -cne $context.attempt -or
-        $Batch['candidate'] -isnot [string] -or $Batch.candidate -cnotmatch $shaPattern -or $Batch.candidate -ceq $legacyBaseline -or
+    $maxCases = $Batch['candidate'] -ceq '' ? $legacyScenarioLabels.Count : $runtimeScenarios.Count
+    if ($Batch.Count -ne 7 -or $Batch['run'] -cne $context.run -or $Batch['attempt'] -cne $context.attempt -or
+        $Batch['baseline'] -cnotin 'historical', 'rollout' -or $Batch['candidate'] -isnot [string] -or
+        ($Batch.candidate -cne '' -and ($Batch.candidate -cnotmatch $shaPattern -or $Batch.candidate -ceq $legacyBaseline)) -or
         $Batch['main'] -isnot [string] -or $Batch.main -cnotmatch $shaPattern -or $Batch['cases'] -isnot [array] -or
-        $Batch.cases.Count -gt $runtimeScenarios.Count -or $Batch['init'] -cne (Get-ReleaseFixtureRuntimeInit)) {
+        $Batch.cases.Count -gt $maxCases -or $Batch['init'] -cne (Get-ReleaseFixtureRuntimeInit)) {
         throw 'The batch does not match this workflow attempt and the trusted fixture init.'
     }
 }
@@ -163,6 +355,9 @@ function Get-ReleaseFixtureEvidenceIdentity {
     )
 
     "$($Plan.repositoryId):$($Plan.main)"
+    foreach ($item in $Plan.baseline) {
+        "retain:$($item.releaseId):$($item.tag):$($item.commit):$($item.prerelease)"
+    }
     foreach ($item in $Plan.cases) {
         $body = [Text.Encoding]::UTF8.GetBytes($item.comment.body)
         "$($item.case.number):$($item.comment.id):$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($body)))"
@@ -232,14 +427,15 @@ function Invoke-ReleaseFixtureLifecycle {
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)]
-        [ValidateSet('Legacy', 'Candidate', 'Plan', 'Cleanup')]
+        [ValidateSet('Prepare', 'Legacy', 'Candidate', 'Plan', 'Cleanup')]
         [string] $Stage,
 
         [Parameter(Mandatory)]
         [string] $Directory,
 
         [Parameter()]
-        [string] $Candidate,
+        [AllowEmptyString()]
+        [string] $Candidate = '',
 
         [Parameter()]
         [string] $ArtifactId
@@ -248,13 +444,19 @@ function Invoke-ReleaseFixtureLifecycle {
     $context = Get-ReleaseFixtureRuntimeContext
     $batchPath = Join-Path -Path $Directory -ChildPath 'batch.json'
     $planPath = Join-Path -Path $Directory -ChildPath 'plan.json'
-    $baseline = @{ releaseId = $historicalReleaseId; tag = $historicalTag; commit = $historicalCommit; prerelease = $false }
     if (-not $PSCmdlet.ShouldProcess($fixtureRepo, "Run fixture lifecycle stage '$Stage'")) {
         return
     }
+    if ($Stage -ceq 'Prepare') {
+        if ($context.event -cne 'workflow_dispatch') {
+            throw 'Prepare the fixture runtime only from a manual dispatch.'
+        }
+        Initialize-ReleaseFixtureRuntime -Confirm:$false
+        return
+    }
     if ($Stage -ceq 'Legacy') {
-        if ($Candidate -cnotmatch $shaPattern -or $Candidate -ceq $legacyBaseline) {
-            throw 'The lifecycle requires the exact non-legacy producer candidate SHA.'
+        if ($Candidate -cne '' -and ($Candidate -cnotmatch $shaPattern -or $Candidate -ceq $legacyBaseline)) {
+            throw 'Supply the exact non-legacy candidate SHA or omit it to test only the published action.'
         }
         $init = Get-ReleaseFixtureRuntimeInit
         if ((Get-ReleaseFixtureMain -RepositoryApi $fixtureApi -Branch $runtimeBranch) -cne $init) {
@@ -262,13 +464,17 @@ function Invoke-ReleaseFixtureLifecycle {
         }
         Wait-ReleaseFixtureIdle
         Assert-ReleaseFixtureCleanupIdle -Runtime
-        $null = Get-ReleaseFixtureCleanupInventory -Runtime -Main $init -Release @($baseline) -Tag @($baseline)
+        $baselineName = Get-ReleaseFixtureStartBaseline -Main $init -Runtime
         $checks = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/commits/$init/check-runs?per_page=1" `
             -TokenVariable 'RELEASE_FIXTURE_READ_TOKEN'
         if ($checks['check_runs'] -isnot [array]) {
             throw 'The fixture Checks API did not return a valid check list.'
         }
-        $labels = @($legacyScenarioLabels.Values) + @($scenarioLabels.Values) | Where-Object { $_ } | Sort-Object -Unique
+        $labels = @($legacyScenarioLabels.Values)
+        if ($Candidate) {
+            $labels += @($scenarioLabels.Values)
+        }
+        $labels = $labels | Where-Object { $_ } | Sort-Object -Unique
         foreach ($label in $labels) {
             $encoded = [uri]::EscapeDataString($label)
             $actual = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/labels/$encoded"
@@ -281,7 +487,8 @@ function Invoke-ReleaseFixtureLifecycle {
         }
         $null = New-Item -Path $Directory -ItemType Directory
         $batch = @{
-            init = $init; main = $init; candidate = $Candidate; run = $context.run; attempt = $context.attempt; cases = @()
+            init = $init; main = $init; candidate = $Candidate; run = $context.run; attempt = $context.attempt
+            baseline = $baselineName; cases = @()
         }
         $batch | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $batchPath -Encoding utf8
         Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'initialized=true' -Encoding utf8
@@ -311,18 +518,22 @@ function Invoke-ReleaseFixtureLifecycle {
         $null = Invoke-ReleaseFixtureCleanup @remove -Confirm:$false
         Assert-ReleaseFixtureRuntimeBatch -Batch $batch
         Assert-ReleaseFixtureCleanupIdle -Runtime
-        $null = Get-ReleaseFixtureCleanupInventory -Runtime -Main $batch.main -Release @($baseline) -Tag @($baseline)
+        $retained = (Get-ReleaseFixtureRuntimeBaseline -Name $batch.baseline).releases
+        $inventory = @{ Runtime = $true; Main = $batch.main; Release = $retained; Tag = $retained; RetainedTags = $retained.tag }
+        $null = Get-ReleaseFixtureCleanupInventory @inventory
         Reset-ReleaseFixtureRuntime -ExpectedHead $batch.main -Init $batch.init -Confirm:$false
-        $null = Get-ReleaseFixtureCleanupInventory -Runtime -Main $batch.init -Release @($baseline) -Tag @($baseline)
-        Write-Information -MessageData "Restored fixture runtime to init $($batch.init) and retained $historicalTag." -InformationAction Continue
+        $inventory.Main = $batch.init
+        $null = Get-ReleaseFixtureCleanupInventory @inventory
+        Write-Information -MessageData "Restored fixture runtime to init $($batch.init) and kept the $($batch.baseline) inventory." `
+            -InformationAction Continue
         return
     }
 
     $legacyCount = $legacyScenarioLabels.Count
     $index = $batch.cases.Count
     $limit = $Stage -ceq 'Legacy' ? $legacyCount : $runtimeScenarios.Count
-    if ($Stage -ceq 'Candidate' -and $index -ne $legacyCount) {
-        throw 'Finish all legacy cases before testing the candidate.'
+    if ($Stage -ceq 'Candidate' -and ($batch.candidate -ceq '' -or $index -ne $legacyCount)) {
+        throw 'Select a candidate and finish all legacy cases before the candidate matrix.'
     }
     $progress = {
         param($Line)
