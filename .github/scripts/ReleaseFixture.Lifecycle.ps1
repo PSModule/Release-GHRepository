@@ -1,6 +1,6 @@
 $runtimeScenarios = @(
     'legacy-no-release', 'legacy-auto-off', 'legacy-patch', 'legacy-minor', 'legacy-auto-on', 'legacy-settings', 'legacy-major',
-    'legacy-prerelease', 'one-step', 'configured-default', 'missing-decision', 'staged', 'preview', 'skip', 'ci-failure'
+    'legacy-prerelease'
 )
 
 function Get-ReleaseFixtureRuntimeContext {
@@ -15,7 +15,7 @@ function Get-ReleaseFixtureRuntimeContext {
     $workflow = "$producerRepo/.github/workflows/Fixture-Test.yml@refs/heads/main"
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_WORKFLOW_REF -cne $workflow -or
         $env:GITHUB_REPOSITORY -cne $producerRepo -or $env:GITHUB_REF -cne 'refs/heads/main' -or
-        $env:GITHUB_EVENT_NAME -cnotin 'workflow_dispatch', 'workflow_run' -or
+        $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
         $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]*\z' -or $env:GITHUB_RUN_ATTEMPT -cnotmatch '\A[1-9][0-9]*\z') {
         throw 'Run the fixture lifecycle only from Fixture Test on protected producer main.'
     }
@@ -23,7 +23,6 @@ function Get-ReleaseFixtureRuntimeContext {
         run      = $env:GITHUB_RUN_ID
         attempt  = $env:GITHUB_RUN_ATTEMPT
         artifact = "release-fixture-evidence-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-        event    = $env:GITHUB_EVENT_NAME
     }
 }
 
@@ -264,12 +263,10 @@ function Assert-ReleaseFixtureRuntimeBatch {
     )
 
     $context = Get-ReleaseFixtureRuntimeContext
-    $maxCases = $Batch['candidate'] -ceq '' ? $legacyScenarioLabels.Count : $runtimeScenarios.Count
-    if ($Batch.Count -ne 7 -or $Batch['run'] -cne $context.run -or $Batch['attempt'] -cne $context.attempt -or
-        $Batch['baseline'] -cnotin 'historical', 'rollout' -or $Batch['candidate'] -isnot [string] -or
-        ($Batch.candidate -cne '' -and ($Batch.candidate -cnotmatch $shaPattern -or $Batch.candidate -ceq $legacyBaseline)) -or
+    if ($Batch.Count -ne 6 -or $Batch['run'] -cne $context.run -or $Batch['attempt'] -cne $context.attempt -or
+        $Batch['baseline'] -cnotin 'historical', 'rollout' -or
         $Batch['main'] -isnot [string] -or $Batch.main -cnotmatch $shaPattern -or $Batch['cases'] -isnot [array] -or
-        $Batch.cases.Count -gt $maxCases -or $Batch['init'] -cne (Get-ReleaseFixtureRuntimeInit)) {
+        $Batch.cases.Count -gt $runtimeScenarios.Count -or $Batch['init'] -cne (Get-ReleaseFixtureRuntimeInit)) {
         throw 'The batch does not match this workflow attempt and the trusted fixture init.'
     }
 }
@@ -310,13 +307,11 @@ function Assert-ReleaseFixtureRuntimeSeries {
     $head = $Batch.init
     for ($index = 0; $index -lt $Cases.Count; $index++) {
         $case = $Cases[$index].case
-        $expectedScenario = $runtimeScenarios[$index]
-        $candidate = $expectedScenario.StartsWith('legacy-', [StringComparison]::Ordinal) ? $legacyBaseline : $Batch.candidate
         if ($case.caseId -cne (Get-ReleaseFixtureRuntimeCaseId -Batch $Batch -Index $index) -or
-            $case.scenario -cne $expectedScenario -or $case.candidate -cne $candidate -or $case.parent -cne $head) {
+            $case.scenario -cne $runtimeScenarios[$index] -or $case.candidate -cne $legacyBaseline -or $case.parent -cne $head) {
             throw "Fixture pull request $($case.url) is not the next verified case after $head."
         }
-        if ($case.event -ceq 'push' -or $case['activity'] -ceq 'closed') {
+        if ($case['activity'] -ceq 'closed') {
             $head = $case.source
         }
     }
@@ -370,7 +365,7 @@ function Get-ReleaseFixtureEvidenceIdentity {
 function Reset-ReleaseFixtureRuntime {
     <#
         .SYNOPSIS
-        Restore only the runtime branch if it still points to the expected tested commit.
+        Restore the runtime and remove only verified case refs if their heads still match.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -378,14 +373,26 @@ function Reset-ReleaseFixtureRuntime {
         [string] $ExpectedHead,
 
         [Parameter(Mandatory)]
-        [string] $Init
+        [string] $Init,
+
+        [Parameter()]
+        [AllowEmptyCollection()]
+        [object[]] $Cases = @()
     )
 
     if ($ExpectedHead -cnotmatch $shaPattern -or $Init -cnotmatch $shaPattern) {
         throw 'Runtime reset requires two exact commit SHAs.'
     }
-    if ($ExpectedHead -ceq $Init -or -not $PSCmdlet.ShouldProcess("$fixtureRepo/$runtimeBranch", "Restore init at $Init")) {
+    if (($ExpectedHead -ceq $Init -and $Cases.Count -eq 0) -or
+        -not $PSCmdlet.ShouldProcess("$fixtureRepo/$runtimeBranch", "Restore init at $Init and remove verified case refs")) {
         return
+    }
+    $heads = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($case in $Cases) {
+        if ($case.caseId -cnotmatch '\A[1-9][0-9]*-[1-9][0-9]*\z' -or $case.head -cnotmatch $shaPattern) {
+            throw 'Fixture ref cleanup requires an exact case ID and head SHA for each ref.'
+        }
+        $heads.Add("refs/heads/release-fixture/$($case.caseId)", $case.head)
     }
     $token = [Environment]::GetEnvironmentVariable('GH_TOKEN')
     if ([string]::IsNullOrWhiteSpace($token)) {
@@ -407,8 +414,28 @@ function Reset-ReleaseFixtureRuntime {
         if ((git @git rev-parse FETCH_HEAD) -cne $Init) {
             throw "Fixture init changed before the reset. Expected $Init."
         }
-        # An explicit lease makes the reset conditional on the exact verified remote head.
-        $null = git @git push --quiet --no-follow-tags "--force-with-lease=${ref}:$ExpectedHead" "$fixtureUrl.git" "${Init}:$ref"
+        $leases = [System.Collections.Generic.List[string]]::new()
+        $updates = [System.Collections.Generic.List[string]]::new()
+        $leases.Add("--force-with-lease=${ref}:$ExpectedHead")
+        $updates.Add("${Init}:$ref")
+        if ($heads.Count -gt 0) {
+            $names = @($heads.Keys)
+            foreach ($line in (git @git ls-remote --refs "$fixtureUrl.git" @names)) {
+                $sha, $name = $line -split "`t", 2
+                if (-not $name -or -not $heads.ContainsKey($name) -or $sha -cne $heads[$name]) {
+                    throw "A fixture case ref changed after verification: $name"
+                }
+                $leases.Add("--force-with-lease=${name}:$sha")
+                $updates.Add(":$name")
+            }
+        }
+        # A stale lease on any target stops both the reset and the case ref deletions.
+        $null = git @git push --quiet --no-follow-tags --atomic @leases "$fixtureUrl.git" @updates
+        $verify = @($ref) + @($heads.Keys)
+        $actual = @(git @git ls-remote --refs "$fixtureUrl.git" @verify)
+        if ($actual.Count -ne 1 -or $actual[0] -cne "$Init`t$ref") {
+            throw 'Git did not confirm the exact init ref and removal of the batch case refs.'
+        }
     } finally {
         $env:RELEASE_FIXTURE_GIT_AUTH = $authorization
         $env:GIT_TERMINAL_PROMPT = $terminal
@@ -422,20 +449,16 @@ function Invoke-ReleaseFixtureLifecycle {
         Run the hosted fixture batch, verify its evidence, or restore the post-init state.
 
         .EXAMPLE
-        Invoke-ReleaseFixtureLifecycle -Stage Legacy -Candidate $candidate -Directory $evidenceDirectory
+        Invoke-ReleaseFixtureLifecycle -Stage Legacy -Directory $evidenceDirectory
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)]
-        [ValidateSet('Prepare', 'Legacy', 'Candidate', 'Plan', 'Cleanup')]
+        [ValidateSet('Prepare', 'Legacy', 'Plan', 'Cleanup')]
         [string] $Stage,
 
         [Parameter(Mandatory)]
         [string] $Directory,
-
-        [Parameter()]
-        [AllowEmptyString()]
-        [string] $Candidate = '',
 
         [Parameter()]
         [string] $ArtifactId
@@ -448,16 +471,10 @@ function Invoke-ReleaseFixtureLifecycle {
         return
     }
     if ($Stage -ceq 'Prepare') {
-        if ($context.event -cne 'workflow_dispatch') {
-            throw 'Prepare the fixture runtime only from a manual dispatch.'
-        }
         Initialize-ReleaseFixtureRuntime -Confirm:$false
         return
     }
     if ($Stage -ceq 'Legacy') {
-        if ($Candidate -cne '' -and ($Candidate -cnotmatch $shaPattern -or $Candidate -ceq $legacyBaseline)) {
-            throw 'Supply the exact non-legacy candidate SHA or omit it to test only the published action.'
-        }
         $init = Get-ReleaseFixtureRuntimeInit
         if ((Get-ReleaseFixtureMain -RepositoryApi $fixtureApi -Branch $runtimeBranch) -cne $init) {
             throw "Fixture runtime must already match init at $init. Inspect the prior batch."
@@ -470,11 +487,7 @@ function Invoke-ReleaseFixtureLifecycle {
         if ($checks['check_runs'] -isnot [array]) {
             throw 'The fixture Checks API did not return a valid check list.'
         }
-        $labels = @($legacyScenarioLabels.Values)
-        if ($Candidate) {
-            $labels += @($scenarioLabels.Values)
-        }
-        $labels = $labels | Where-Object { $_ } | Sort-Object -Unique
+        $labels = $legacyScenarioLabels.Values | Where-Object { $_ } | Sort-Object -Unique
         foreach ($label in $labels) {
             $encoded = [uri]::EscapeDataString($label)
             $actual = Invoke-ReleaseFixtureRequest -Path "$fixtureApi/labels/$encoded"
@@ -487,8 +500,7 @@ function Invoke-ReleaseFixtureLifecycle {
         }
         $null = New-Item -Path $Directory -ItemType Directory
         $batch = @{
-            init = $init; main = $init; candidate = $Candidate; run = $context.run; attempt = $context.attempt
-            baseline = $baselineName; cases = @()
+            init = $init; main = $init; run = $context.run; attempt = $context.attempt; baseline = $baselineName; cases = @()
         }
         $batch | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $batchPath -Encoding utf8
         Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'initialized=true' -Encoding utf8
@@ -515,13 +527,14 @@ function Invoke-ReleaseFixtureLifecycle {
         }
         $evidencePath = Join-Path -Path $Directory -ChildPath 'apply-evidence.json'
         $remove = @{ BatchPath = $batchPath; ReviewedPlanPath = $planPath; EvidencePath = $evidencePath; Runtime = $true; Apply = $true }
-        $null = Invoke-ReleaseFixtureCleanup @remove -Confirm:$false
+        $completed = Invoke-ReleaseFixtureCleanup @remove -Confirm:$false
         Assert-ReleaseFixtureRuntimeBatch -Batch $batch
         Assert-ReleaseFixtureCleanupIdle -Runtime
         $retained = (Get-ReleaseFixtureRuntimeBaseline -Name $batch.baseline).releases
         $inventory = @{ Runtime = $true; Main = $batch.main; Release = $retained; Tag = $retained; RetainedTags = $retained.tag }
         $null = Get-ReleaseFixtureCleanupInventory @inventory
-        Reset-ReleaseFixtureRuntime -ExpectedHead $batch.main -Init $batch.init -Confirm:$false
+        $cases = @($completed.cases | ForEach-Object { $_.case })
+        Reset-ReleaseFixtureRuntime -ExpectedHead $batch.main -Init $batch.init -Cases $cases -Confirm:$false
         $inventory.Main = $batch.init
         $null = Get-ReleaseFixtureCleanupInventory @inventory
         Write-Information -MessageData "Restored fixture runtime to init $($batch.init) and kept the $($batch.baseline) inventory." `
@@ -529,31 +542,19 @@ function Invoke-ReleaseFixtureLifecycle {
         return
     }
 
-    $legacyCount = $legacyScenarioLabels.Count
-    $index = $batch.cases.Count
-    $limit = $Stage -ceq 'Legacy' ? $legacyCount : $runtimeScenarios.Count
-    if ($Stage -ceq 'Candidate' -and ($batch.candidate -ceq '' -or $index -ne $legacyCount)) {
-        throw 'Select a candidate and finish all legacy cases before the candidate matrix.'
-    }
     $progress = {
         param($Line)
         Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- $Line" -Encoding utf8
         Write-Information -MessageData $Line -InformationAction Continue
     }
-    for (; $index -lt $limit; $index++) {
+    for ($index = 0; $index -lt $runtimeScenarios.Count; $index++) {
         $caseId = Get-ReleaseFixtureRuntimeCaseId -Batch $batch -Index $index
         $run = @{
             Scenario = $runtimeScenarios[$index]; CaseId = $caseId; ExpectedMain = $batch.main; Runtime = $true; Progress = $progress
         }
-        if ($Stage -ceq 'Legacy') {
-            $result = Invoke-ReleaseFixtureLegacyScenario @run -Confirm:$false
-            $report = $result.report
-            $case = $result.case
-        } else {
-            $result = Invoke-ReleaseFixtureRun @run -Candidate $batch.candidate -Confirm:$false
-            $report = $result.pushReport ?? $result.openReport
-            $case = $result.merged ?? $result.case
-        }
+        $result = Invoke-ReleaseFixtureLegacyScenario @run -Confirm:$false
+        $report = $result.report
+        $case = $result.case
         $releaseId = $null
         if ($report.tag) {
             $tag = [uri]::EscapeDataString($report.tag)
@@ -566,7 +567,7 @@ function Invoke-ReleaseFixtureLifecycle {
         $caseEvidence = Join-Path -Path $Directory -ChildPath "$caseId.json"
         $result | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $caseEvidence -Encoding utf8
         $batch.cases += @{ pullRequest = $case.number; candidate = $case.candidate; releaseId = $releaseId }
-        if ($case.event -ceq 'push' -or $case['activity'] -ceq 'closed') {
+        if ($case['activity'] -ceq 'closed') {
             $batch.main = $case.source
         }
         $batch | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $batchPath -Encoding utf8

@@ -1632,21 +1632,13 @@ function Invoke-ReleaseFixtureRun {
         [double] $TimeoutSeconds = 600,
 
         [Parameter()]
-        [double] $PollSeconds = 30,
-
-        [Parameter()]
-        [AllowEmptyString()]
-        [string] $ExpectedMain = '',
-
-        [Parameter()]
-        [switch] $Runtime
+        [double] $PollSeconds = 30
     )
 
     if (-not $PSCmdlet.ShouldProcess("Fixture case $CaseId", "Run the $Scenario scenario")) {
         return
     }
-    $start = @{ Scenario = $Scenario; Candidate = $Candidate; CaseId = $CaseId; ExpectedMain = $ExpectedMain; Runtime = $Runtime }
-    $case = Start-ReleaseFixtureCase @start -Confirm:$false
+    $case = Start-ReleaseFixtureCase -Scenario $Scenario -Candidate $Candidate -CaseId $CaseId -Confirm:$false
     Add-ReleaseFixtureLabel -Case $case -Confirm:$false
     & $Progress "Opened fixture pull request [#$($case.number)]($($case.url)) at head $($case.head)."
     $openReport = Wait-ReleaseFixtureReport -Case $case
@@ -1658,13 +1650,13 @@ function Invoke-ReleaseFixtureRun {
     & $Progress "Verified open report [$($openReport.run)]($($openReport.run))."
 
     if ($case.scenario -ceq 'missing-decision') {
-        $null = Close-ReleaseFixtureCase -PullRequest ([string] $case.number) -ExpectedHead $case.head -Runtime:$Runtime -Confirm:$false
+        $null = Close-ReleaseFixtureCase -PullRequest ([string] $case.number) -ExpectedHead $case.head -Confirm:$false
         & $Progress "Closed pull request #$($case.number) without merging."
         return @{ case = $case; openReport = $openReport; merged = $null; pushReport = $null }
     }
 
     $merged = Merge-ReleaseFixtureCase -PullRequest ([string] $case.number) -ExpectedHead $case.head -Lane 'Candidate' `
-        -TimeoutSeconds $TimeoutSeconds -PollSeconds $PollSeconds -Runtime:$Runtime -Confirm:$false
+        -TimeoutSeconds $TimeoutSeconds -PollSeconds $PollSeconds -Confirm:$false
     & $Progress "Checks passed and squash merged pull request #$($case.number) as $($merged.source)."
     $pushReport = Wait-ReleaseFixtureReport -Case $merged
     if ($publishesPatch -and ($pushReport.tag -cne $expectedPatchTag -or "v$($pushReport.version)" -cne $expectedPatchTag)) {

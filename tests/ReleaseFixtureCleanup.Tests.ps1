@@ -23,8 +23,10 @@ BeforeAll {
 
     $script:originalFixtureToken = $env:GH_TOKEN
     $script:originalReadToken = $env:RELEASE_FIXTURE_READ_TOKEN
+    $script:originalProducerToken = $env:RELEASE_FIXTURE_PRODUCER_TOKEN
     $env:GH_TOKEN = 'fixture-test-token'
     $env:RELEASE_FIXTURE_READ_TOKEN = 'producer-test-token'
+    $env:RELEASE_FIXTURE_PRODUCER_TOKEN = 'producer-artifact-test-token'
 
     function Add-TestFixtureCase {
         <#
@@ -108,11 +110,32 @@ BeforeAll {
 
         ConvertTo-Json -InputObject @{ main = $main; cases = $Cases } -Depth 5 | Set-Content -LiteralPath $state.batchPath
     }
+
+    function Add-TestRolloutBaseline {
+        <#
+            .SYNOPSIS
+            Add the six observed rollout pairs to the historical fixture baseline.
+        #>
+        $rollout = @(
+            @{ id = 471054974; tag = 'v0.0.2'; sha = '5947b3e2613cb1e9468e251b6aae6ff443d1dc7c' }
+            @{ id = 471058334; tag = 'v0.1.0'; sha = '66bd7b8f3b16eeae79f35734ed021a993eca6cb4' }
+            @{ id = 471060885; tag = 'v0.1.1'; sha = '7b232f4243932fbec16d804df3f54a5c2bcdd75d' }
+            @{ id = 471063323; tag = 'v0.1.2'; sha = 'ef779992fb738052c194c1fbbcef4ae3d88093e5' }
+            @{ id = 471066726; tag = 'v1.0.0'; sha = '007345c16cac6b0cbc7fd9905643cba611afba58' }
+            @{ id = 471068158; tag = 'v1.0.1-releasefixture476351311291.1'; sha = '59217baa62448933c8d57ec3cfec02f6f3d90bb8' }
+        )
+        foreach ($item in $rollout) {
+            $state.releases.Add(@{ id = $item.id; tag_name = $item.tag; draft = $false; prerelease = $item.tag.Contains('-') })
+            $state.tags.Add(@{ ref = "refs/tags/$($item.tag)"; object = @{ type = 'commit'; sha = $item.sha } })
+        }
+        $rollout
+    }
 }
 
 AfterAll {
     $env:GH_TOKEN = $originalFixtureToken
     $env:RELEASE_FIXTURE_READ_TOKEN = $originalReadToken
+    $env:RELEASE_FIXTURE_PRODUCER_TOKEN = $originalProducerToken
 }
 
 Describe 'The static release fixture cleanup' {
@@ -131,7 +154,7 @@ Describe 'The static release fixture cleanup' {
             writes    = [System.Collections.Generic.List[string]]::new()
             retag     = $false
             startRun  = $false
-            archive   = @{ main = $main; pairs = 2 }
+            archive   = @{ main = $main; pairs = 2; cases = 3; path = $evidencePath; start = 0 }
         }
         $state.releases.Add(@{ id = 469899766; tag_name = 'v0.0.1'; draft = $false; prerelease = $false; immutable = $false; assets = @() })
         $state.tags.Add(@{ ref = 'refs/tags/v0.0.1'; object = @{ type = 'commit'; sha = $baselineSha } })
@@ -147,9 +170,10 @@ Describe 'The static release fixture cleanup' {
         Mock -CommandName Invoke-WebRequest -ModuleName ReleaseFixture -MockWith {
             $endpoint = $Uri.PathAndQuery -creplace '[?&]per_page=100&page=1\z', ''
             $response = if ($Method -ceq 'DELETE') {
-                if ($state.writes.Count -eq 0) {
-                    $archive = [IO.File]::ReadAllText($evidencePath) | ConvertFrom-Json -AsHashtable
-                    if ($archive.main -cne $state.archive.main -or $archive.remove.Count -ne $state.archive.pairs -or $archive.cases.Count -ne 3) {
+                if ($state.writes.Count -eq $state.archive.start) {
+                    $archive = [IO.File]::ReadAllText($state.archive.path) | ConvertFrom-Json -AsHashtable
+                    if ($archive.main -cne $state.archive.main -or $archive.remove.Count -ne $state.archive.pairs -or
+                        $archive.cases.Count -ne $state.archive.cases) {
                         throw 'An API write started before the complete evidence was saved.'
                     }
                 }
@@ -208,7 +232,10 @@ Describe 'The static release fixture cleanup' {
 
     Context 'Hosted cleanup' {
         BeforeEach {
-            Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeContext { @{ run = '100'; attempt = '1' } }
+            $state.run = '100'
+            Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeContext {
+                @{ run = $state.run; attempt = '1'; artifact = "release-fixture-evidence-$($state.run)-1" }
+            }
             Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeInit { $main }
             $state.runtimeRef = "$api/git/ref/heads/release-fixture-runtime"
             $state.get[$api].default_branch = 'release-fixture-runtime'
@@ -217,7 +244,7 @@ Describe 'The static release fixture cleanup' {
             $state.releases.RemoveRange(1, 2)
             $state.tags.RemoveRange(1, 2)
             $state.batch = @{
-                init = $main; main = $main; candidate = $candidateSha; run = '100'; attempt = '1'; baseline = 'historical'; cases = @()
+                init = $main; main = $main; run = '100'; attempt = '1'; baseline = 'historical'; cases = @()
             }
             $state.batch | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $state.batchPath
         }
@@ -244,22 +271,8 @@ Describe 'The static release fixture cleanup' {
         }
 
         It 'removes a new batch publication without deleting any of the seven retained rollout pairs' {
-            $rollout = @(
-                @{ id = 471054974; tag = 'v0.0.2'; sha = '5947b3e2613cb1e9468e251b6aae6ff443d1dc7c' }
-                @{ id = 471058334; tag = 'v0.1.0'; sha = '66bd7b8f3b16eeae79f35734ed021a993eca6cb4' }
-                @{ id = 471060885; tag = 'v0.1.1'; sha = '7b232f4243932fbec16d804df3f54a5c2bcdd75d' }
-                @{ id = 471063323; tag = 'v0.1.2'; sha = 'ef779992fb738052c194c1fbbcef4ae3d88093e5' }
-                @{ id = 471066726; tag = 'v1.0.0'; sha = '007345c16cac6b0cbc7fd9905643cba611afba58' }
-                @{ id = 471068158; tag = 'v1.0.1-releasefixture476351311291.1'; sha = '59217baa62448933c8d57ec3cfec02f6f3d90bb8' }
-            )
-            foreach ($item in $rollout) {
-                $state.releases.Add(@{
-                        id = $item.id; tag_name = $item.tag; draft = $false; prerelease = $item.tag.Contains('-')
-                    })
-                $state.tags.Add(@{ ref = "refs/tags/$($item.tag)"; object = @{ type = 'commit'; sha = $item.sha } })
-            }
+            $rollout = @(Add-TestRolloutBaseline)
             $state.batch.baseline = 'rollout'
-            $state.batch.candidate = ''
             $parent = $state.batch.init
             $legacyScenarios = 'legacy-no-release', 'legacy-auto-off', 'legacy-patch'
             for ($index = 0; $index -lt $legacyScenarios.Count; $index++) {
@@ -275,7 +288,8 @@ Describe 'The static release fixture cleanup' {
             }
             $state.batch.main = $parent
             $state.get[$state.runtimeRef].object.sha = $parent
-            $state.archive = @{ main = $parent; pairs = 1 }
+            $state.archive.main = $parent
+            $state.archive.pairs = 1
             $state.batch | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $state.batchPath
             $plan = Invoke-ReleaseFixtureCleanup -BatchPath $state.batchPath -Runtime
             $plan.baseline.releaseId | Should -Be (@(469899766) + $rollout.id)
@@ -288,6 +302,114 @@ Describe 'The static release fixture cleanup' {
             $state.writes.ToArray() | Should -Be @("$api/releases/999", "$api/git/refs/tags/v1.0.1")
             $state.releases.id | Should -Be (@(469899766) + $rollout.id)
             $state.tags.ref | Should -Be (@('refs/tags/v0.0.1') + ($rollout.tag | ForEach-Object { "refs/tags/$_" }))
+        }
+
+        It 'completes two sequential published-action batches and restores the same clean fixture after each' {
+            $rollout = @(Add-TestRolloutBaseline)
+            $caseRefs = "$api/git/matching-refs/heads/release-fixture/"
+            $state.order = [System.Collections.Generic.List[string]]::new()
+            $stableCommit = '007345c16cac6b0cbc7fd9905643cba611afba58'
+            $state.get["$api/releases/latest"] = @{ id = 471066726; tag_name = 'v1.0.0' }
+            $state.get["$api/compare/$stableCommit...$main"] = @{ status = 'ahead'; merge_base_commit = @{ sha = $stableCommit } }
+            $state.get["$api/commits/$main/check-runs?per_page=1"] = @{ check_runs = @() }
+            foreach ($label in 'NoRelease', 'release:patch', 'release:minor', 'release:major', 'prerelease') {
+                $encoded = [uri]::EscapeDataString($label)
+                $state.get["$api/labels/$encoded"] = @{ name = $label }
+            }
+            Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureLegacyScenario {
+                if (-not $Runtime -or $ExpectedMain -cne $state.get[$state.runtimeRef].object.sha) {
+                    throw 'The case started on the wrong runtime commit.'
+                }
+                $state.order.Add($Scenario)
+                $number = [int] $state.run * 100 + $state.order.Count
+                $tag = switch -CaseSensitive ($Scenario) {
+                    'legacy-patch' { 'v1.0.1' }
+                    'legacy-minor' { 'v1.1.0' }
+                    'legacy-auto-on' { 'v1.1.1' }
+                    'legacy-settings' { 'v1.1.2' }
+                    'legacy-major' { 'v2.0.0' }
+                    'legacy-prerelease' { "v2.0.1-releasefixture$($CaseId.Replace('-', '')).1" }
+                }
+                $caseParams = @{
+                    Number = $number; Candidate = $legacySha; Scenario = $Scenario; Parent = $ExpectedMain; CaseId = $CaseId
+                }
+                if ($tag) {
+                    $caseParams.Tag = $tag
+                    $caseParams.ReleaseId = 50000 + $number
+                }
+                $null = Add-TestFixtureCase @caseParams
+                $pull = $state.get["$api/pulls/$number"]
+                $pull.base.ref = 'release-fixture-runtime'
+                $prerelease = $Scenario -ceq 'legacy-prerelease'
+                $source = $pull.head.sha
+                if ($prerelease) {
+                    $ref = $pull.head.ref
+                    $state.get[$caseRefs] = @(@{ ref = "refs/heads/$ref"; object = @{ type = 'commit'; sha = $source } })
+                    $escaped = [uri]::EscapeDataString("PSModule:$ref")
+                    $state.get["$api/pulls?state=closed&head=$escaped"] = @($pull)
+                } else {
+                    $source = '{0:x40}' -f (100 + $number)
+                    $state.get[$state.runtimeRef].object.sha = $source
+                }
+                if ($tag) {
+                    $state.get["$api/releases/tags/$tag"] = $state.releases[-1]
+                }
+                @{
+                    case   = @{
+                        number = $number; candidate = $legacySha; source = $source
+                        activity = if ($prerelease) { 'labeled' } else { 'closed' }
+                    }
+                    report = @{ tag = $tag }
+                }
+            }
+            Mock -ModuleName ReleaseFixture -CommandName Reset-ReleaseFixtureRuntime {
+                $owned = $Cases | Where-Object scenario -CEQ 'legacy-prerelease'
+                $remaining = $state.get[$caseRefs]
+                if ($state.get[$state.runtimeRef].object.sha -cne $ExpectedHead -or $Init -cne $main -or $Cases.Count -ne 8 -or
+                    $remaining.Count -ne 1 -or $remaining[0].ref -cne "refs/heads/release-fixture/$($owned.caseId)" -or
+                    $remaining[0].object.sha -cne $owned.head) {
+                    throw 'The reset did not receive the verified runtime and case refs.'
+                }
+                $state.get[$state.runtimeRef].object.sha = $Init
+                $state.get[$caseRefs] = @()
+            }
+
+            $output = $env:GITHUB_OUTPUT
+            try {
+                $env:GITHUB_OUTPUT = Join-Path -Path $TestDrive -ChildPath 'hosted-output'
+                foreach ($runId in '100', '101') {
+                    $state.run = $runId
+                    $state.order.Clear()
+                    $folder = Join-Path -Path $TestDrive -ChildPath "evidence-$runId"
+                    Invoke-ReleaseFixtureLifecycle -Stage Legacy -Directory $folder -Confirm:$false
+                    Invoke-ReleaseFixtureLifecycle -Stage Plan -Directory $folder -Confirm:$false
+                    $plan = Get-Content -LiteralPath (Join-Path -Path $folder -ChildPath 'plan.json') -Raw | ConvertFrom-Json -AsHashtable
+                    $plan.cases.case.scenario | Should -Be @(
+                        'legacy-no-release', 'legacy-auto-off', 'legacy-patch', 'legacy-minor', 'legacy-auto-on', 'legacy-settings',
+                        'legacy-major', 'legacy-prerelease'
+                    )
+                    $plan.remove.tag | Should -Be @(
+                        'v1.0.1', 'v1.1.0', 'v1.1.1', 'v1.1.2', 'v2.0.0', "v2.0.1-releasefixture${runId}108.1"
+                    )
+                    $state.get["$script:producerApi/actions/artifacts/$runId"] = @{
+                        id = [long] $runId; name = "release-fixture-evidence-$runId-1"; expired = $false
+                        workflow_run = @{ id = [long] $runId }
+                    }
+                    $state.archive = @{
+                        main  = $plan.main; pairs = 6; cases = 8; start = $state.writes.Count
+                        path = Join-Path -Path $folder -ChildPath 'apply-evidence.json'
+                    }
+                    Invoke-ReleaseFixtureLifecycle -Stage Cleanup -Directory $folder -ArtifactId $runId -Confirm:$false
+                    ($state.writes.Count - $state.archive.start) | Should -Be 12
+                    $state.get[$state.runtimeRef].object.sha | Should -BeExactly $main
+                    $state.get[$caseRefs].Count | Should -Be 0
+                    $state.releases.id | Should -Be (@(469899766) + $rollout.id)
+                    $state.tags.ref | Should -Be (@('refs/tags/v0.0.1') + ($rollout.tag | ForEach-Object { "refs/tags/$_" }))
+                    $state.tags.object.sha | Should -Be (@($baselineSha) + $rollout.sha)
+                }
+            } finally {
+                $env:GITHUB_OUTPUT = $output
+            }
         }
     }
 

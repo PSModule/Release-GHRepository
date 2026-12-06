@@ -5,7 +5,6 @@ BeforeAll {
     $root = Split-Path -Path $PSScriptRoot -Parent
     Import-Module -Name (Join-Path -Path $root -ChildPath '.github' -AdditionalChildPath 'scripts', 'ReleaseFixture.psm1') -Force
     $script:base = 'a' * 40
-    $script:candidate = 'b' * 40
     $script:tested = 'c' * 40
     $script:originalOutput = $env:GITHUB_OUTPUT
 }
@@ -43,7 +42,7 @@ Describe 'The hosted fixture lifecycle' {
         }
         Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureCleanup {
             if ($Apply) { $state.events.Add('Delete verified release/tag pairs') }
-            @{ main = $script:tested; remove = @(@{ releaseId = 123 }) }
+            @{ main = $script:tested; remove = @(@{ releaseId = 123 }); cases = @() }
         }
         Mock -ModuleName ReleaseFixture -CommandName Reset-ReleaseFixtureRuntime {
             $state.events.Add("Reset $ExpectedHead to $Init")
@@ -53,76 +52,11 @@ Describe 'The hosted fixture lifecycle' {
 
     It 'does not try to overwrite a dirty starting runtime' {
         $state.head = $script:tested
-        { Invoke-ReleaseFixtureLifecycle -Stage Legacy -Candidate $script:candidate -Directory $folder -Confirm:$false } |
+        { Invoke-ReleaseFixtureLifecycle -Stage Legacy -Directory $folder -Confirm:$false } |
             Should -Throw -ExpectedMessage '*runtime*init*'
         Should -Invoke -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureLegacyScenario -Times 0 -Exactly
         Should -Invoke -ModuleName ReleaseFixture -CommandName Reset-ReleaseFixtureRuntime -Times 0 -Exactly
         Test-Path -LiteralPath (Join-Path -Path $folder -ChildPath 'batch.json') | Should -BeFalse
-    }
-
-    It 'runs the eight published cases without a candidate and plans cleanup for that batch' {
-        Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureLegacyScenario {
-            $state.events.Add($Scenario)
-            $number = $state.events.Count + 100
-            $source = '{0:x40}' -f $number
-            $activity = if ($Scenario -ceq 'legacy-prerelease') { 'labeled' } else { 'closed' }
-            if ($activity -ceq 'closed') { $state.head = $source }
-            @{
-                case   = @{
-                    number = $number; candidate = '750abed0ecab02394554b610dc3aa191e75e3248'
-                    scenario = $Scenario; source = $source; event = 'pull_request'; activity = $activity
-                }
-                report = @{ tag = $null }
-            }
-        }
-        Invoke-ReleaseFixtureLifecycle -Stage Legacy -Directory $folder -Confirm:$false
-        Invoke-ReleaseFixtureLifecycle -Stage Plan -Directory $folder -Confirm:$false
-        $batch = Get-Content -LiteralPath (Join-Path -Path $folder -ChildPath 'batch.json') -Raw | ConvertFrom-Json -AsHashtable
-        $batch.candidate | Should -BeNullOrEmpty
-        $batch.cases.Count | Should -Be 8
-        $batch.main | Should -BeExactly $state.head
-        $state.events.ToArray() | Should -Be @(
-            'Inventory', 'legacy-no-release', 'legacy-auto-off', 'legacy-patch', 'legacy-minor', 'legacy-auto-on',
-            'legacy-settings', 'legacy-major', 'legacy-prerelease'
-        )
-    }
-
-    It 'runs the two case matrices in order from the verified predecessors with distinct IDs' {
-        $mockCase = {
-            if ($ExpectedMain -cne $state.head -or -not $Runtime) { throw "Case $CaseId did not use the verified runtime head." }
-            $state.events.Add($Scenario)
-            $number = $state.events.Count + 100
-            $source = '{0:x40}' -f $number
-            $closedOnly = $Scenario -cin 'legacy-prerelease', 'missing-decision'
-            $case = @{
-                number    = $number
-                scenario  = $Scenario
-                source    = $source
-                event     = if ($Scenario -clike 'legacy-*' -or $closedOnly) { 'pull_request' } else { 'push' }
-                activity  = if (-not $closedOnly) { 'closed' }
-                candidate = if ($Scenario -clike 'legacy-*') { '750abed0ecab02394554b610dc3aa191e75e3248' } else { $Candidate }
-            }
-            if (-not $closedOnly) { $state.head = $source }
-            $report = @{ tag = $null }
-            if ($Scenario -clike 'legacy-*') { return @{ case = $case; report = $report } }
-            @{ case = $case; merged = $null; openReport = $report; pushReport = $null }
-        }
-        Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureLegacyScenario -MockWith $mockCase
-        Mock -ModuleName ReleaseFixture -CommandName Invoke-ReleaseFixtureRun -MockWith $mockCase
-
-        Invoke-ReleaseFixtureLifecycle -Stage Legacy -Candidate $script:candidate -Directory $folder -Confirm:$false
-        Invoke-ReleaseFixtureLifecycle -Stage Candidate -Directory $folder -Confirm:$false
-
-        $state.events.ToArray() | Should -Be @(
-            'Inventory', 'legacy-no-release', 'legacy-auto-off', 'legacy-patch', 'legacy-minor', 'legacy-auto-on',
-            'legacy-settings', 'legacy-major', 'legacy-prerelease', 'one-step', 'configured-default', 'missing-decision',
-            'staged', 'preview', 'skip', 'ci-failure'
-        )
-        $batch = Get-Content -LiteralPath (Join-Path -Path $folder -ChildPath 'batch.json') -Raw | ConvertFrom-Json -AsHashtable
-        $batch.cases.Count | Should -Be 15
-        $batch.main | Should -BeExactly $state.head
-        $recorded = @(Get-ChildItem -LiteralPath $folder -Filter '100-*.json' | ForEach-Object { $_.BaseName })
-        $recorded | Should -Be @(101..115 | ForEach-Object { "100-$_" })
     }
 
     Context 'After validated cases' {
@@ -130,8 +64,7 @@ Describe 'The hosted fixture lifecycle' {
             $state.head = $script:tested
             $null = New-Item -Path $folder -ItemType Directory
             $batch = @{
-                main = $script:tested; init = $script:base; candidate = $script:candidate; run = '100'; attempt = '1'
-                baseline = 'historical'; cases = @()
+                main = $script:tested; init = $script:base; run = '100'; attempt = '1'; baseline = 'historical'; cases = @()
             }
             $batch | ConvertTo-Json | Set-Content -LiteralPath (Join-Path -Path $folder -ChildPath 'batch.json')
             @{ main = $script:tested; remove = @(@{ releaseId = 123 }) } | ConvertTo-Json |
@@ -168,7 +101,7 @@ Describe 'Preparing the runtime from the deployed producer seed' {
         $script:bootstrap = @{
             init = $null; runtime = $null; bodies = [System.Collections.Generic.List[object]]::new()
         }
-        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeContext { @{ event = 'workflow_dispatch' } }
+        Mock -ModuleName ReleaseFixture -CommandName Get-ReleaseFixtureRuntimeContext { @{ run = '100'; attempt = '1' } }
         Mock -ModuleName ReleaseFixture -CommandName Assert-ReleaseFixtureRepository {}
         Mock -ModuleName ReleaseFixture -CommandName Assert-ReleaseFixtureRuntimeProtection {}
         Mock -ModuleName ReleaseFixture -CommandName Assert-ReleaseFixtureCleanupIdle {}
@@ -247,10 +180,12 @@ Describe 'The exact Git ref restore' {
         git -C $source switch --quiet -c release-fixture-runtime
         git -C $source -c user.name=Test -c user.email=test@example.invalid commit --quiet --allow-empty -m 'Test case'
         $script:head = git -C $source rev-parse HEAD
+        git -C $source branch release-fixture/100-108 $script:head
+        git -C $source branch release-fixture/99-101 $script:init
         git clone --quiet --bare $source "$remote.git"
     }
 
-    It 'moves only the runtime ref, and does not move it when the expected SHA is stale' {
+    It 'restores runtime and removes only verified case heads, with no ref changes if a lease is stale' {
         InModuleScope ReleaseFixture -Parameters @{ Remote = $remote; Init = $init; Head = $head } {
             param($Remote, $Init, $Head)
 
@@ -260,9 +195,18 @@ Describe 'The exact Git ref restore' {
                 $script:fixtureUrl = $Remote
                 $env:GH_TOKEN = 'local-git-test'
                 $params = @{ Init = $Init; Confirm = $false }
-                { Reset-ReleaseFixtureRuntime @params -ExpectedHead ('d' * 40) } | Should -Throw
+                $case = @{ caseId = '100-108'; head = $Head }
+                { Reset-ReleaseFixtureRuntime @params -ExpectedHead ('d' * 40) -Cases @($case) } | Should -Throw
                 (git "--git-dir=$Remote.git" rev-parse refs/heads/release-fixture-runtime) | Should -BeExactly $Head
-                Reset-ReleaseFixtureRuntime @params -ExpectedHead $Head
+                (git "--git-dir=$Remote.git" rev-parse refs/heads/release-fixture/100-108) | Should -BeExactly $Head
+
+                $case.head = $Init
+                { Reset-ReleaseFixtureRuntime @params -ExpectedHead $Head -Cases @($case) } |
+                    Should -Throw -ExpectedMessage '*case ref*changed*'
+                (git "--git-dir=$Remote.git" rev-parse refs/heads/release-fixture-runtime) | Should -BeExactly $Head
+
+                $case.head = $Head
+                Reset-ReleaseFixtureRuntime @params -ExpectedHead $Head -Cases @($case)
             } finally {
                 $script:fixtureUrl = $url
                 $env:GH_TOKEN = $token
@@ -271,5 +215,7 @@ Describe 'The exact Git ref restore' {
         (git "--git-dir=$remote.git" rev-parse refs/heads/release-fixture-runtime) | Should -BeExactly $init
         (git "--git-dir=$remote.git" rev-parse refs/heads/main) | Should -BeExactly $init
         (git "--git-dir=$remote.git" rev-parse refs/heads/release-fixture-init) | Should -BeExactly $init
+        $caseRefs = @(git "--git-dir=$remote.git" for-each-ref --format='%(refname)' refs/heads/release-fixture/)
+        $caseRefs | Should -Be @('refs/heads/release-fixture/99-101')
     }
 }

@@ -18,10 +18,10 @@ on: # zizmor: ignore[dangerous-triggers]
           - skip
           - ci-failure
       candidate_pr:
-        description: Open producer PR for candidate tests. Omit in lifecycle mode to test the published action only.
+        description: Open producer PR for the separate single-case test. Leave empty for the lifecycle.
         type: string
       lifecycle:
-        description: Run the published-action matrix and restore init. Optionally run a candidate matrix too.
+        description: Run the current published-action matrix, then clean up and restore init.
         type: boolean
         default: false
       prepare_runtime:
@@ -58,14 +58,14 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.id == github.event.repository.id))
     runs-on: ubuntu-24.04
-    timeout-minutes: 145
+    timeout-minutes: 95
     permissions:
       actions: read
       checks: read
       contents: read
       pull-requests: read
     env:
-      FIXTURE_LIFECYCLE: ${{ inputs.lifecycle || vars.RELEASE_FIXTURE_LIFECYCLE == 'true' }}
+      FIXTURE_LIFECYCLE: ${{ github.event_name == 'workflow_dispatch' && (inputs.lifecycle || vars.RELEASE_FIXTURE_LIFECYCLE == 'true') }}
       FIXTURE_PREPARE: ${{ inputs.prepare_runtime == true }}
     steps:
       - name: Confirm the exact repository and ref
@@ -79,6 +79,9 @@ jobs:
           if ($env:FIXTURE_PREPARE -ceq 'true' -and ($env:CANDIDATE_PR -or $env:FIXTURE_PR)) {
               throw 'Leave candidate_pr and fixture_pr empty when preparing the runtime.'
           }
+          if ($env:FIXTURE_LIFECYCLE -ceq 'true' -and $env:CANDIDATE_PR) {
+              throw 'The lifecycle tests the published action. Leave candidate_pr empty.'
+          }
 
       - name: Check out the trusted workflow commit
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -88,9 +91,7 @@ jobs:
 
       - name: Resolve the candidate SHA and check the fixture contract
         id: candidate
-        if: >-
-          env.FIXTURE_PREPARE != 'true' &&
-          (env.FIXTURE_LIFECYCLE != 'true' || github.event_name == 'workflow_run' || inputs.candidate_pr != '')
+        if: env.FIXTURE_PREPARE != 'true' && env.FIXTURE_LIFECYCLE != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_PR: ${{ inputs.candidate_pr }}
@@ -131,28 +132,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.fixture-token.outputs.token }}
           RELEASE_FIXTURE_READ_TOKEN: ${{ secrets.RELEASE_FIXTURE_READ_TOKEN || github.token }}
-          CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
-        run: ./.github/scripts/Invoke-ReleaseFixtureLifecycle.ps1 -Stage Legacy -Candidate $env:CANDIDATE_SHA
-
-      - name: Refresh the fixture token for the candidate matrix
-        id: candidate-token
-        if: steps.legacy.outcome == 'success' && steps.candidate.outputs.sha != ''
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.SHELLY_CLIENT_ID }}
-          private-key: ${{ secrets.SHELLY_PRIVATE_KEY }}
-          owner: PSModule
-          repositories: Release-GHRepository-Test
-          permission-contents: write
-          permission-pull-requests: write
-
-      - name: Run all cases for the exact candidate
-        if: steps.candidate-token.outcome == 'success'
-        timeout-minutes: 50
-        env:
-          GH_TOKEN: ${{ steps.candidate-token.outputs.token }}
-          RELEASE_FIXTURE_READ_TOKEN: ${{ secrets.RELEASE_FIXTURE_READ_TOKEN || github.token }}
-        run: ./.github/scripts/Invoke-ReleaseFixtureLifecycle.ps1 -Stage Candidate
+        run: ./.github/scripts/Invoke-ReleaseFixtureLifecycle.ps1 -Stage Legacy
 
       - name: Mint a fixture token for teardown
         id: cleanup-token

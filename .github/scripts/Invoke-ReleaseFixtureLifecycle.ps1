@@ -5,19 +5,14 @@
     Run one stage of the protected fixture test workflow.
 
     .EXAMPLE
-    ./Invoke-ReleaseFixtureLifecycle.ps1 -Stage Legacy -Candidate $env:CANDIDATE_SHA
+    ./Invoke-ReleaseFixtureLifecycle.ps1 -Stage Legacy
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    # Prepare the refs, run cases, verify cleanup evidence, or restore the runtime.
+    # Prepare the refs, run published-action cases, verify cleanup evidence, or restore the runtime.
     [Parameter(Mandatory)]
-    [ValidateSet('Prepare', 'Legacy', 'Candidate', 'Plan', 'Cleanup')]
+    [ValidateSet('Prepare', 'Legacy', 'Plan', 'Cleanup')]
     [string] $Stage,
-
-    # The exact SHA from the producer candidate check.
-    [Parameter()]
-    [AllowEmptyString()]
-    [string] $Candidate = '',
 
     # The retained artifact ID from the evidence upload step.
     [Parameter()]
