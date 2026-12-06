@@ -214,6 +214,25 @@ Describe 'Branch prerelease cleanup' {
         $script:deletedTags[0] | Should -BeExactly $ExpectedTag
     }
 
+    It 'Validates the full SemVer tag, including build metadata, for branch prereleases' {
+        $global:ReleaseCleanupTestState.Releases = @(
+            [pscustomobject]@{ tagName = 'v1.2.4-featuretest+build.1'; isPrerelease = $true; isLatest = $false }
+            [pscustomobject]@{ tagName = 'v1.2.4-featuretest.1+build.5'; isPrerelease = $true; isLatest = $false }
+            [pscustomobject]@{ tagName = 'v01.2.4-featuretest.1'; isPrerelease = $true; isLatest = $false }
+            [pscustomobject]@{ tagName = 'v1.2.4-featuretest..1'; isPrerelease = $true; isLatest = $false }
+            [pscustomobject]@{ tagName = 'v1.2.4-featuretest.01'; isPrerelease = $true; isLatest = $false }
+            [pscustomobject]@{ tagName = 'v1.2.4-featuretest.1+'; isPrerelease = $true; isLatest = $false }
+            [pscustomobject]@{ tagName = 'v1.2.4-featuretest.1+build..1'; isPrerelease = $true; isLatest = $false }
+        )
+        $script:event | ConvertTo-Json -Depth 5 | Set-Content -Path $env:GITHUB_EVENT_PATH
+
+        & $script:mainPath | Out-Null
+
+        $script:deletedTags.Count | Should -Be 2
+        $script:deletedTags[0] | Should -BeExactly 'v1.2.4-featuretest+build.1'
+        $script:deletedTags[1] | Should -BeExactly 'v1.2.4-featuretest.1+build.5'
+    }
+
     It 'Cleans up plain, incremental, and date-based branch prereleases (merged: <Merged>)' -ForEach @(
         @{ Merged = $false }
         @{ Merged = $true }
