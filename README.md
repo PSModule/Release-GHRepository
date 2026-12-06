@@ -188,7 +188,8 @@ See the [required check design][release-decision-check].
 ### Publish and clean up prereleases
 
 Use a separate PR job for prereleases and cleanup. Keep it separate from the stable publisher.
-Use trusted base-repository code and run the write-enabled job only for same-repository pull requests.
+Run the write-enabled job only for same-repository pull requests, and use this setup only if you trust everyone who can push a branch in the repository.
+On `pull_request`, checking out the base revision selects the action code but does not change which workflow definition GitHub runs.
 For an open PR, only a valid decision with `release:prerelease` can publish. Edits to the PR description do not require another prerelease.
 Handle `closed` for cleanup even when there is no release decision.
 
