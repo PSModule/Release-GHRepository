@@ -365,7 +365,22 @@ if ($createPrerelease -or $createRelease -or $whatIf) {
 }
 
 LogGroup 'List prereleases using the same name' {
-    $prereleasesToCleanup = $releases | Where-Object { $_.tagName -like "*$prereleaseName*" }
+    $prereleasesToCleanup = @()
+    if ([string]::IsNullOrEmpty($prereleaseName)) {
+        Write-Warning "Skipping prerelease cleanup: branch [$prHeadRef] has no alphanumeric prerelease name."
+    } else {
+        # Match a valid SemVer tag whose first prerelease identifier is the branch name, not a substring of the tag.
+        $escapedVersionPrefix = [regex]::Escape($versionPrefix)
+        $escapedPrereleaseName = [regex]::Escape($prereleaseName)
+        $numericIdentifier = '(?:0|[1-9][0-9]*)'
+        $prereleaseIdentifier = "(?:${numericIdentifier}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+        $buildMetadata = '(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+        $prereleaseTagPattern = "^${escapedVersionPrefix}${numericIdentifier}\.${numericIdentifier}\.${numericIdentifier}" +
+            "-${escapedPrereleaseName}(?:\.${prereleaseIdentifier})*${buildMetadata}$"
+        $prereleasesToCleanup = $releases | Where-Object {
+            $_.isPrerelease -eq $true -and $_.tagName -cmatch $prereleaseTagPattern
+        }
+    }
     $prereleasesToCleanup | Select-Object -Property name, publishedAt, isPrerelease, isLatest | Format-Table | Out-String
 }
 
