@@ -1,0 +1,105 @@
+name: Fixture Lifecycle
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: Fixture Test-${{ github.ref }}
+  queue: max
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  Lifecycle:
+    name: Set up, test, and reset the published-action fixture
+    if: github.repository == 'PSModule/Release-GHRepository' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: release-fixture-runtime
+    timeout-minutes: 95
+    permissions:
+      actions: read
+      contents: read
+    env:
+      RELEASE_FIXTURE_INIT: ${{ vars.RELEASE_FIXTURE_INIT }}
+    steps:
+      - name: Check out the trusted workflow commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Mint a token for the fixed fixture
+        id: fixture
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SHELLY_CLIENT_ID }}
+          private-key: ${{ secrets.SHELLY_PRIVATE_KEY }}
+          owner: PSModule
+          repositories: Release-GHRepository-Test
+          permission-administration: read
+          permission-actions: read
+          permission-checks: read
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Install the transient fixture and run the current scenarios
+        id: test
+        timeout-minutes: 50
+        env:
+          GH_TOKEN: ${{ steps.fixture.outputs.token }}
+          RELEASE_FIXTURE_READ_TOKEN: ${{ steps.fixture.outputs.token }}
+          RELEASE_FIXTURE_APP_SLUG: ${{ steps.fixture.outputs.app-slug }}
+          RELEASE_FIXTURE_RULES_TOKEN: ${{ secrets.RELEASE_FIXTURE_RULES_TOKEN }}
+        run: ./.github/scripts/Invoke-ReleaseFixtureLifecycle.ps1 -Stage Run
+
+      - name: Refresh the fixture token for cleanup
+        id: cleanup-token
+        if: always() && steps.test.outputs.initialized == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SHELLY_CLIENT_ID }}
+          private-key: ${{ secrets.SHELLY_PRIVATE_KEY }}
+          owner: PSModule
+          repositories: Release-GHRepository-Test
+          permission-administration: read
+          permission-actions: read
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Verify the batch and prepare its cleanup evidence
+        id: plan
+        if: always() && steps.cleanup-token.outcome == 'success'
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ steps.cleanup-token.outputs.token }}
+          RELEASE_FIXTURE_READ_TOKEN: ${{ steps.cleanup-token.outputs.token }}
+          RELEASE_FIXTURE_APP_SLUG: ${{ steps.cleanup-token.outputs.app-slug }}
+          RELEASE_FIXTURE_RULES_TOKEN: ${{ secrets.RELEASE_FIXTURE_RULES_TOKEN }}
+        run: ./.github/scripts/Invoke-ReleaseFixtureLifecycle.ps1 -Stage Plan
+
+      - name: Retain the fixture evidence before cleanup
+        id: evidence
+        if: always() && steps.test.outputs.initialized == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-fixture-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-fixture-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+
+      - name: Reset the fixture to its README-only init
+        if: always() && steps.plan.outcome == 'success' && steps.evidence.outcome == 'success'
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ steps.cleanup-token.outputs.token }}
+          RELEASE_FIXTURE_READ_TOKEN: ${{ steps.cleanup-token.outputs.token }}
+          RELEASE_FIXTURE_APP_SLUG: ${{ steps.cleanup-token.outputs.app-slug }}
+          RELEASE_FIXTURE_RULES_TOKEN: ${{ secrets.RELEASE_FIXTURE_RULES_TOKEN }}
+          RELEASE_FIXTURE_PRODUCER_TOKEN: ${{ github.token }}
+          FIXTURE_EVIDENCE_ARTIFACT_ID: ${{ steps.evidence.outputs.artifact-id }}
+        run: ./.github/scripts/Invoke-ReleaseFixtureLifecycle.ps1 -Stage Cleanup -ArtifactId $env:FIXTURE_EVIDENCE_ARTIFACT_ID

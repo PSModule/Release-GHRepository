@@ -116,3 +116,9 @@ permissions:
   contents: write # Required to create releases
   pull-requests: write # Required to create comments on the PRs
 ```
+
+## Fixture maintenance
+
+The [fixture lifecycle](docs/Fixture-Test.md#run-the-full-fixture-lifecycle) runs the published action against a dedicated test
+repository. The producer installs the test files for each batch, runs the scenarios, and resets the fixture to its README-only
+state after it saves the evidence. This does not change the release action or its `AutoCleanup` setting.

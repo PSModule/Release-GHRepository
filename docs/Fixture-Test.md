@@ -3,12 +3,51 @@
 The goal of this harness is in the [fixture acceptance specification](Fixture-Acceptance-Spec.md). This guide describes the
 current implementation, which does not yet meet that specification.
 
-**Run legacy coverage first.** The one-shot comparison is optional and cannot resume after the legacy rollout.
+Use the [full lifecycle](#run-the-full-fixture-lifecycle) to verify the published action without a producer pull request.
+The one-shot comparison and the original candidate check are separate. Neither is a prerequisite for the full lifecycle.
 
-1. [Verify and retain the `v0.0.1` baseline](#verify-the-historical-legacy-baseline) before you deploy the new seed.
-2. Deploy the approved seed, check the label prerequisites, and [run all eight legacy cases](#test-documented-v203-behavior).
-3. [Test the exact candidate separately](#test-the-exact-candidate-after-the-legacy-matrix) with the current fixture inventory.
-4. Enable the [automatic candidate check](#test-a-producer-pull-request-automatically) after both sets of evidence pass.
+## Run the full fixture lifecycle
+
+Dispatch **Fixture Lifecycle** from producer `main` after you [reset and register the existing fixture](#reset-and-register-the-existing-fixture).
+There are no run inputs. It tests published `v2.0.3`; it does not run a candidate pull request. The producer workflows that
+write to the fixture share one concurrency group. The lifecycle holds that lock from setup through cleanup.
+
+1. **Set up.** Verify the registered repository and the App-only update rule. The exact init commit must contain only
+   `README.md`, and there must be no releases, tags, case branches, open fixture cases, or test labels. The producer installs
+   the transient workflows, scenario files, and labels. It does not change the README.
+2. **Test.** Create `v0.0.1` through a real first-release case. Run the eight published-action scenarios in order. Each case
+   uses real GitHub events. The fixture workflow receives only its own GitHub token, not the producer's installation token.
+3. **Clean up.** Verify the case reports and exact release, tag, branch, and label identities. Upload the evidence. Delete
+   only the verified batch resources. Reset the default branch to the exact init commit and remove verified case heads in
+   one atomic Git push. Confirm the README is the only file, the release and tag lists are empty, and the original labels remain.
+
+The workflow attempts cleanup even if a test fails. It can remove a verified prefix if the failed case left no unverified
+changes. An open case, unexpected resource, invalid evidence, or failed upload blocks cleanup. Keep the failed run's
+artifact and inspect the fixture before starting another run. A canceled or interrupted cleanup can leave a partial batch.
+
+### Reset and register the existing fixture
+
+Use `PSModule/Release-GHRepository-Test` (repository ID `1477027955`). Do not create, delete, or rename a repository.
+The one-time reset discards the old release inventory and branch history. It is separate from routine batch cleanup.
+The lifecycle refuses to start with the old inventory, including the old `v0.0.1` release and tag.
+
+1. Pause other fixture writers. Close the old open pull requests and wait for the fixture runs to finish. Keep Actions
+   and squash merges enabled. Do not enable immutable releases.
+2. Have a PSModule administrator authorize the cutover on this fixture only. Its inherited rules block force pushes.
+   Use an authorized reset to move `main` to a new initial commit with no parents. The commit must contain only the exact bytes
+   of [`fixtures/release-fixture/runtime/README.md`](../fixtures/release-fixture/runtime/README.md). Do not remove the old releases,
+   tags, or other branches until the admin has verified the replacement ref. Confirm only `main` remains and the release and
+   tag inventories are empty. GitHub pull request records are not deleted.
+3. Keep `refs/heads/main` protected by one active repository ruleset that restricts updates and deletion. Set Shelly
+   (App ID `4528702`) as its sole **Always** bypass actor. Do not change protections for other repositories. Do not keep an
+   overlapping rule on fixture `main` or allow the tested action to bypass the rule.
+4. Approve `Workflows: write` and `Actions`, `Checks`, and `Administration: read` for Shelly. These are App-level grants.
+   The workflow reuses `SHELLY_CLIENT_ID` and `SHELLY_PRIVATE_KEY` and scopes each token to the fixture.
+   In the producer's `release-fixture-runtime` Actions environment, allow only `main` and set `RELEASE_FIXTURE_INIT`
+   to the init commit SHA. If the App cannot read the bypass list, provide a fixture-scoped `RELEASE_FIXTURE_RULES_TOKEN`
+   that can read that list. The workflow uses it only to read the rule and refuses to run if the check fails.
+5. After the producer change lands, run **Fixture Lifecycle** twice. Use the retained evidence and the final inventory to
+   confirm both runs started and ended at the same README-only commit. No workflow files need a separate deployment.
 
 ## Test a producer pull request automatically
 
@@ -16,9 +55,9 @@ Open release code pull requests in `PSModule/Release-GHRepository` against `main
 repository or from a fork. The **Fixture Candidate Request** workflow starts when a pull request changes `action.yml`
 or `src/`. It runs when the pull request opens, reopens, or gets a new head commit.
 
-After the legacy matrix and the [separate exact-candidate case](#test-the-exact-candidate-after-the-legacy-matrix) pass, set
-the producer Actions variable `RELEASE_FIXTURE_PR_TESTS` to `true`. A one-shot pair is not required. Until then, the
-automatic fixture job is skipped.
+This is the old route for the pre-reset fixture. To enable it before the cutover, set the producer Actions variable
+`RELEASE_FIXTURE_PR_TESTS` to `true`. Leave it disabled for the README-only lifecycle. The rest of this guide records the
+pre-reset procedures; they are not prerequisites for the new suite.
 
 The request workflow does not use credentials, check out code, or send artifacts. **Fixture Test** runs from the
 trusted producer workflow commit. It uses GitHub's request metadata and checks the pull request through the API. If the
@@ -28,9 +67,8 @@ The driver writes a case file with the exact producer SHA. GitHub then runs the 
 `PSModule/Release-GHRepository-Test`. Those workflows check out the producer action at that SHA. Only the fixture runs
 the candidate action. No fork, branch name input, or fixture dispatch is necessary.
 
-The automatic run uses the `one-step` patch case. It does not run the full bump matrix or reset the fixture. The request job
-only starts the work. Check the **Fixture Test** run summary for the producer pull request, exact SHA, fixture pull request,
-and release evidence. For an already-open pull request, use the manual `candidate_pr` input to test its current head.
+The automatic candidate run uses the original `one-step` patch case. The request job only starts the work. Check the **Fixture Test**
+summary for the exact candidate SHA and the fixture evidence. Use `candidate_pr` to test an already-open pull request.
 
 ## Trusted fixture seed
 
@@ -48,8 +86,8 @@ The seed files keep their exact bytes (`-text -whitespace` in `.gitattributes`).
 
 Maintenance check: `Assert-ReleaseFixtureSeed -Main <fixture main SHA>` with a read token prints nothing when the files match.
 
-Maintainers can run [Fixture Test](../.github/workflows/Fixture-Test.yml) from `main` in this repository after the
-[fixture repository](https://github.com/PSModule/Release-GHRepository-Test) has the schema-2 contract and workflows.
+Before the lifecycle cutover, maintainers can run [Fixture Test](../.github/workflows/Fixture-Test.yml) from producer `main`
+after the [fixture repository](https://github.com/PSModule/Release-GHRepository-Test) has the schema-2 contract and workflows.
 
 | Input | Run a case | Verify a push (recovery) |
 | --- | --- | --- |
@@ -248,7 +286,8 @@ original one-release inventory, not the later matrix inventory.
 
 The legacy scenarios run the published action at `750abed0ecab02394554b610dc3aa191e75e3248` in
 `PSModule/Release-GHRepository-Test`. They need an existing stable `v` release and its tag, not a completed pair.
-The new scenarios have not run live.
+The original eight cases passed in fixture pull requests 10 through 17. Keep their inventory until the
+[separate exact-candidate check](#test-the-exact-candidate-after-the-legacy-matrix) passes.
 
 Before the first dispatch:
 
@@ -305,18 +344,14 @@ fixture at that time. The expected tag is not fixed at `v0.0.2`. Keep the exact 
 tested squash, and verified release and tag target. If the producer PR head changes, test the new head before you use
 the result to enable automatic checks.
 
-## Check historical evidence without writing to the fixture
+## Test the lifecycle locally
 
-[Fixture Driver Test](../.github/workflows/Fixture-Driver-Test.yml) reads the real GitHub API on producer pull requests.
-It checks the retained `v0.0.1` release, tag target, and bot report from fixture PR 8. It also checks that the driver rejects
-fixture PR 6, which GitHub closed without merging. The check permits newer releases and does not require fixture `main` to
-stay at the historical squash. Set `GH_TOKEN` to a token with read access to the fixture. Run this command from
-the repository root with PowerShell 7.4 or later:
+The credential-free local tests run two batches against one simulated fixture. They also use a local Git repository to verify
+the exact reset, case ref deletion, and stale leases. They do not exercise GitHub's live permissions or remove live objects:
 
 ```powershell
-.\tests\Test-ReleaseFixtureEvidence.ps1
+Invoke-Pester -Path .\tests
 ```
 
-This check does not write to the fixture or run a new release. The fixture keeps non-mocked Pester checks for case selection
-and inventory validation. These checks do not prove release behavior. Only a new run of the selected fixture case verifies
-that behavior for the selected action SHA.
+[Fixture Driver Test](../.github/workflows/Fixture-Driver-Test.yml) runs the local tests on producer pull requests.
+It does not depend on releases, tags, or pull requests left in the fixture. Only a live lifecycle run verifies the GitHub integration.
